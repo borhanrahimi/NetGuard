@@ -22,13 +22,14 @@ Goal: turn the prototype into a well-structured, testable Python package.
 - [x] Service name lookup (22 → ssh, 443 → https)
 - [x] Unit tests with `pytest`, linting with `ruff`
 
-## Phase 2 — Device discovery ⏳
+## Phase 2 — Device discovery ✅
 
 Goal: know what is on the local network.
 
-- [ ] Discover devices on the LAN (ARP scan, ping sweep fallback)
-- [ ] Record IP, MAC address, hostname, and hardware vendor
-- [ ] Persist scans and devices in SQLite
+- [x] Discover devices on the LAN (concurrent ping sweep + OS ARP cache, no root needed)
+- [x] Record IP, MAC address, hostname (reverse DNS), and hardware vendor (IEEE OUI list)
+- [x] Detect randomized / private MAC addresses
+- [x] Persist scans and devices in SQLite (`netguard discover`, `netguard devices`)
 
 ## Phase 3 — Change detection ⏳
 

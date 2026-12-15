@@ -1,6 +1,10 @@
+import urllib.error
+from ipaddress import ip_network
+
 import pytest
 
-from netguard import cli
+from netguard import cli, discovery, vendors
+from netguard.discovery import Device
 from netguard.host_info import HostInfo
 from netguard.port_scanner import PortResult, PortState
 
@@ -86,3 +90,100 @@ def test_scan_unresolvable_host(fake_scan, capsys):
     assert cli.main(["scan", "--host", "no-such-host.invalid"]) == 2
     assert "could not resolve host" in capsys.readouterr().err
     assert fake_scan == []
+
+
+@pytest.fixture
+def netguard_home(tmp_path, monkeypatch):
+    """Keep the database and vendor list out of the real home folder."""
+    monkeypatch.setenv("NETGUARD_HOME", str(tmp_path))
+    return tmp_path
+
+
+@pytest.fixture
+def fake_discover(monkeypatch, netguard_home):
+    """Replace the real network sweep and record how it was called."""
+    calls = []
+
+    def discover_devices(network, timeout, workers, vendors):
+        calls.append({"network": str(network), "timeout": timeout, "workers": workers})
+        return [
+            Device("192.168.1.1", "dc:08:da:d2:14:11", "router.lan", "ASKEY COMPUTER CORP"),
+            Device("192.168.1.43", None, None, None),
+        ]
+
+    monkeypatch.setattr(discovery, "discover_devices", discover_devices)
+    monkeypatch.setattr(discovery, "default_network", lambda: ip_network("192.168.1.0/24"))
+    return calls
+
+
+def test_discover_prints_and_saves(fake_discover, netguard_home, capsys):
+    assert cli.main(["discover"]) == 0
+    out = capsys.readouterr().out
+
+    assert "Discovering devices on 192.168.1.0/24 (254 addresses)" in out
+    assert "192.168.1.1     dc:08:da:d2:14:11  ASKEY COMPUTER CORP" in out
+    assert "192.168.1.43    unknown" in out
+    assert "Found 2 devices" in out
+    assert "Tip: run 'netguard update-vendors'" in out
+    assert "Saved as scan #1" in out
+    assert (netguard_home / "netguard.db").exists()
+
+
+def test_discover_passes_options(fake_discover):
+    cli.main(["discover", "-n", "10.0.0.0/28", "--timeout", "0.5", "--workers", "8", "--no-save"])
+    assert fake_discover == [{"network": "10.0.0.0/28", "timeout": 0.5, "workers": 8}]
+
+
+def test_discover_no_save(fake_discover, netguard_home, capsys):
+    cli.main(["discover", "--no-save"])
+    assert "Saved" not in capsys.readouterr().out
+    assert not (netguard_home / "netguard.db").exists()
+
+
+@pytest.mark.parametrize("network", ["abc", "10.0.0.0/8", "fe80::/64"])
+def test_discover_rejects_bad_network(fake_discover, network):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["discover", "--network", network])
+    assert exc.value.code == 2
+    assert fake_discover == []
+
+
+def test_discover_without_local_ip(fake_discover, monkeypatch, capsys):
+    def no_ip():
+        raise ValueError("could not detect the local IP address")
+
+    monkeypatch.setattr(discovery, "default_network", no_ip)
+    assert cli.main(["discover"]) == 2
+    assert "could not detect the local IP address" in capsys.readouterr().err
+
+
+def test_devices_before_any_discovery(netguard_home, capsys):
+    assert cli.main(["devices"]) == 0
+    assert "No devices saved yet" in capsys.readouterr().out
+
+
+def test_devices_lists_saved_devices(fake_discover, capsys):
+    cli.main(["discover"])
+    capsys.readouterr()
+
+    assert cli.main(["devices"]) == 0
+    out = capsys.readouterr().out
+    assert "dc:08:da:d2:14:11" in out
+    assert "router.lan" in out
+    assert "192.168.1.43" not in out  # no MAC, so it can't be tracked as a device
+    assert "1 known devices, last scan #1" in out
+
+
+def test_update_vendors(monkeypatch, netguard_home, capsys):
+    monkeypatch.setattr(vendors, "download_vendors", lambda path: 40000)
+    assert cli.main(["update-vendors"]) == 0
+    assert "Saved 40000 vendors" in capsys.readouterr().out
+
+
+def test_update_vendors_offline(monkeypatch, netguard_home, capsys):
+    def offline(path):
+        raise urllib.error.URLError("no network")
+
+    monkeypatch.setattr(vendors, "download_vendors", offline)
+    assert cli.main(["update-vendors"]) == 1
+    assert "could not update the vendor list" in capsys.readouterr().err

@@ -40,15 +40,22 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Testing network code without the network.** Tests open a real listening socket on `127.0.0.1` (port 0 lets the OS choose a free port) to check the *open* case, and use `monkeypatch` to fake timeouts for the *filtered* case. The suite needs no internet and runs in well under a second.
 - **Validating input at the edge.** Port specs are parsed by a pure function (`parse_ports`) and plugged into argparse as a `type`, so bad input such as `--ports 70000` becomes a clean usage error instead of a stack trace.
 
+### Phase 2: Device discovery
+
+- **Discovery without root.** Sending raw ARP packets needs root. Instead, NetGuard pings every address at once, which makes the OS do the ARP lookups itself, and then reads the OS's ARP cache. That finds devices that ignore ping too, as long as they answer ARP. The same parser handles the macOS, Linux (`/proc/net/arp`), and Windows table formats.
+- **Identity is the MAC, not the IP.** DHCP hands out new IPs, so devices are keyed by MAC address in SQLite, and an upsert keeps `first_seen` while updating the IP and `last_seen`.
+- **Randomized MACs.** On my home network, 6 of 18 devices (iPhones, iPads, Macs) use private Wi-Fi addresses, which have no manufacturer. These are detected from the "locally administered" bit in the first byte and labeled instead of shown as unknown. They are usually stable per network, but a device that rotates its address will show up as a new device, which Phase 3 has to account for.
+- **Saving atomically.** Each scan is written in one transaction, so a failure never leaves a half-saved scan.
+
 ### Topics for later phases
 
-- Identifying devices reliably when IP addresses change (DHCP)
-- Privilege requirements for ARP scanning
+- Telling a genuinely new device apart from a known one that rotated its MAC
 
 ## Results
 
 - **Scan speed (Phase 1):** 1,024 ports on localhost took 1.61s with one worker and 0.38s with 100 workers, about 4× faster. The gain is far larger on real networks, where filtered ports each wait for the full timeout: 1,000 filtered ports at 0.5s would take over 8 minutes one at a time and about 5 seconds with 100 workers.
-- **Tests:** 33 unit tests with `pytest`; lint and formatting with `ruff`.
+- **Device discovery (Phase 2):** a full /24 sweep of my home network found 18 devices in about 8.5s, with vendors for every device that uses a real MAC.
+- **Tests:** 90 unit tests with `pytest`, none of which touch the real network; lint and formatting with `ruff`.
 - *TBD:* screenshots, coverage numbers.
 
 ## What's next

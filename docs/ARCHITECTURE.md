@@ -30,18 +30,21 @@ flowchart LR
 |---|---|---|
 | `host_info` | Hostname and local IP detection | Done |
 | `port_scanner` | Concurrent TCP connect scan; reports open / closed / filtered and service names | Done |
-| `discovery` | Find devices on the LAN via ARP / ping sweep | Planned |
-| `storage` | Persist devices, scans, and baselines in SQLite | Planned |
+| `discovery` | Find devices on the LAN: ping sweep, then read the OS ARP cache; reverse DNS for hostnames | Done |
+| `vendors` | MAC → manufacturer from the IEEE OUI list; detects randomized MACs | Done |
+| `storage` | Persist devices and scans in SQLite (baselines in Phase 3) | Done |
 | `detector` | Compare the latest scan against the baseline and emit changes | Planned |
 | `risk` | Rules that rate open services by risk | Planned |
-| `cli` | `netguard info` and `netguard scan` subcommands (argparse) | Done |
+| `cli` | `info`, `scan`, `discover`, `devices`, `update-vendors` subcommands (argparse) | Done |
 | `api` + dashboard | FastAPI backend and React frontend | Planned |
 
 ### Design rule: scanning returns data, it does not print
 
 Every scanner returns structured results (dataclasses). Only the presentation layer (CLI, API) formats output. This keeps the core logic testable and lets the same results feed the terminal, the database, and the dashboard.
 
-## Data model *(planned)*
+## Data model
+
+Implemented so far: `devices`, `scans`, and `scan_devices` (which devices each discovery saw). `PORT_RESULT` and `ALERT` arrive with Phase 3. The schema version is stored in SQLite's `PRAGMA user_version`. Data lives in `~/.netguard/` (override with `NETGUARD_HOME`).
 
 ```mermaid
 erDiagram
@@ -77,7 +80,7 @@ erDiagram
     }
 ```
 
-Devices are identified by **MAC address** rather than IP, because IPs change with DHCP.
+Devices are identified by **MAC address** rather than IP, because IPs change with DHCP. Devices whose MAC can't be read are still recorded in the scan, but not tracked as devices.
 
 ## Key decisions
 
@@ -85,6 +88,8 @@ Devices are identified by **MAC address** rather than IP, because IPs change wit
 |---|---|---|
 | Language | Python | Strong networking ecosystem (`socket`, `scapy`), fast to iterate |
 | Port scan method | TCP connect scan | Works without root privileges; reliable |
+| Device discovery | Ping sweep + OS ARP cache | No root needed (unlike crafting raw ARP packets with `scapy`); pinging fills the ARP cache, which also reveals hosts that ignore ping |
+| Vendor lookup | IEEE OUI CSV, downloaded on demand | Complete and authoritative; keeps the package small and dependency-free |
 | Storage | SQLite | Zero setup, single file, sufficient for one network |
 | Concurrency | Thread pool | Network I/O–bound workload; simple and effective |
 | CLI parsing | `argparse` | Standard library, no extra dependency; subcommands built in |
