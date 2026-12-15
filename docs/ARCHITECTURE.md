@@ -33,9 +33,9 @@ flowchart LR
 | `discovery` | Find devices on the LAN: ping sweep, then read the OS ARP cache; reverse DNS for hostnames | Done |
 | `vendors` | MAC → manufacturer from the IEEE OUI list; detects randomized MACs | Done |
 | `storage` | Persist devices and scans in SQLite (baselines in Phase 3) | Done |
-| `detector` | Compare the latest scan against the baseline and emit changes | Planned |
-| `risk` | Rules that rate open services by risk | Planned |
-| `cli` | `info`, `scan`, `discover`, `devices`, `update-vendors` subcommands (argparse) | Done |
+| `detector` | Compare a scan against the baseline and emit alerts with severities (pure functions, no I/O) | Done |
+| `risk` | Table of risky ports with a severity and a plain-language reason | Done |
+| `cli` | `info`, `scan`, `discover`, `devices`, `check`, `baseline`, `alerts`, `update-vendors` (argparse) | Done |
 | `api` + dashboard | FastAPI backend and React frontend | Planned |
 
 ### Design rule: scanning returns data, it does not print
@@ -44,41 +44,76 @@ Every scanner returns structured results (dataclasses). Only the presentation la
 
 ## Data model
 
-Implemented so far: `devices`, `scans`, and `scan_devices` (which devices each discovery saw). `PORT_RESULT` and `ALERT` arrive with Phase 3. The schema version is stored in SQLite's `PRAGMA user_version`. Data lives in `~/.netguard/` (override with `NETGUARD_HOME`).
+Data lives in `~/.netguard/` (override with `NETGUARD_HOME`). The schema version is stored in SQLite's `PRAGMA user_version`; `storage.MIGRATIONS` upgrades older databases in place, each step in one transaction, so saved history is never lost.
 
 ```mermaid
 erDiagram
-    DEVICE ||--o{ PORT_RESULT : has
-    SCAN ||--o{ PORT_RESULT : produces
-    SCAN ||--o{ ALERT : triggers
+    SCAN ||--o{ SCAN_DEVICE : saw
+    SCAN ||--o{ SCAN_PORT : found
+    SCAN ||--o{ ALERT : raised
+    DEVICE ||--o{ SCAN_DEVICE : "seen as"
+    BASELINE_DEVICE ||--o{ BASELINE_PORT : "normally has"
     DEVICE {
         string mac PK
-        string ip
+        string ip "latest"
         string hostname
         string vendor
         datetime first_seen
         datetime last_seen
-        bool trusted
     }
     SCAN {
         int id PK
+        string network
         datetime started_at
-        string target
+        datetime finished_at
+        string checked_ports "NULL for discovery-only"
     }
-    PORT_RESULT {
+    SCAN_DEVICE {
         int scan_id FK
-        string device_mac FK
-        int port
-        string state
+        string ip
+        string mac FK "NULL if unknown"
+        string hostname
+    }
+    SCAN_PORT {
+        int scan_id FK
+        string ip
+        int port "open ports only"
         string service
+    }
+    BASELINE_DEVICE {
+        string mac PK
+        string ip
+        string checked_ports
+        datetime added_at
+    }
+    BASELINE_PORT {
+        string mac FK
+        int port
     }
     ALERT {
         int id PK
         int scan_id FK
         string severity
+        string kind
         string message
+        string ip
+        int port
     }
 ```
+
+## Change detection
+
+`netguard check` runs discovery, scans the same ports on every device with one shared thread pool, saves the scan, and passes it to `detector.compare(baseline, hosts)`:
+
+| Change | Severity |
+|---|---|
+| New open port that is a risky service | critical |
+| Risky service open (even if already in the baseline) | per rule: warning or critical |
+| New device (MAC not in the baseline) | warning |
+| New open port (not risky) | warning |
+| Port closed, or known device not seen | info |
+
+A port only counts as opened or closed if it was checked both in the baseline and in the current scan, so changing `--ports` never causes false alerts. Without a baseline, only risky services are reported.
 
 Devices are identified by **MAC address** rather than IP, because IPs change with DHCP. Devices whose MAC can't be read are still recorded in the scan, but not tracked as devices.
 
@@ -90,6 +125,8 @@ Devices are identified by **MAC address** rather than IP, because IPs change wit
 | Port scan method | TCP connect scan | Works without root privileges; reliable |
 | Device discovery | Ping sweep + OS ARP cache | No root needed (unlike crafting raw ARP packets with `scapy`); pinging fills the ARP cache, which also reveals hosts that ignore ping |
 | Vendor lookup | IEEE OUI CSV, downloaded on demand | Complete and authoritative; keeps the package small and dependency-free |
+| Baseline | Its own tables, saved from a chosen scan | The user decides what "normal" is; `--merge` adds devices without dropping ones that happen to be off |
+| Detector | Pure function over plain dataclasses | Every rule is unit-testable without a database or network |
 | Storage | SQLite | Zero setup, single file, sufficient for one network |
 | Concurrency | Thread pool | Network I/O–bound workload; simple and effective |
 | CLI parsing | `argparse` | Standard library, no extra dependency; subcommands built in |

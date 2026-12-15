@@ -4,8 +4,22 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from netguard import storage
+from netguard.detector import Alert, AlertKind, Host
 from netguard.discovery import Device
-from netguard.storage import connect, list_devices, list_scans, save_scan
+from netguard.port_scanner import PortResult, PortState
+from netguard.risk import Severity
+from netguard.storage import (
+    connect,
+    get_scan,
+    list_alerts,
+    list_devices,
+    list_scans,
+    load_baseline,
+    load_scan_hosts,
+    save_alerts,
+    save_baseline,
+    save_scan,
+)
 
 T1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 T2 = T1 + timedelta(days=1)
@@ -97,3 +111,121 @@ def test_refuses_database_from_newer_version(tmp_path):
 def test_default_db_path_uses_netguard_home(tmp_path, monkeypatch):
     monkeypatch.setenv("NETGUARD_HOME", str(tmp_path))
     assert storage.default_db_path() == tmp_path / "netguard.db"
+
+
+# --- Phase 3: ports, baseline, alerts, upgrades --------------------------------
+
+CHECKED = [22, 80, 443]
+PORT_RESULTS = {
+    ROUTER.ip: [
+        PortResult(22, PortState.CLOSED, "ssh"),
+        PortResult(80, PortState.OPEN, "http"),
+        PortResult(443, PortState.OPEN, "https"),
+    ],
+    PRINTER.ip: [PortResult(80, PortState.OPEN, "http")],
+}
+
+
+def save_check(conn, devices=(ROUTER, PRINTER, NO_MAC), at=T1):
+    return save_scan(conn, "192.168.1.0/24", devices, at, at, CHECKED, PORT_RESULTS)
+
+
+def test_scan_with_ports_round_trips(conn):
+    scan_id = save_check(conn)
+
+    hosts = load_scan_hosts(conn, scan_id)
+    assert [h.ip for h in hosts] == [ROUTER.ip, NO_MAC.ip, PRINTER.ip]
+    router = hosts[0]
+    assert router.mac == ROUTER.mac
+    assert router.vendor == "ASKEY COMPUTER CORP"
+    assert router.open_ports == {80, 443}  # closed ports are not stored
+    assert router.checked_ports == {22, 80, 443}
+    assert get_scan(conn, scan_id).checked_ports == CHECKED
+
+
+def test_discovery_scan_has_no_checked_ports(conn):
+    scan_id = save_scan(conn, "192.168.1.0/24", [ROUTER], T1, T1)
+
+    assert get_scan(conn, scan_id).checked_ports is None
+    [host] = load_scan_hosts(conn, scan_id)
+    assert host.checked_ports == set()
+
+
+def test_get_missing_scan(conn):
+    assert get_scan(conn, 42) is None
+    with pytest.raises(ValueError):
+        load_scan_hosts(conn, 42)
+
+
+def test_no_baseline(conn):
+    assert load_baseline(conn) is None
+    assert storage.baseline_saved_at(conn) is None
+
+
+def test_save_and_load_baseline(conn):
+    scan_id = save_check(conn)
+
+    count = save_baseline(conn, load_scan_hosts(conn, scan_id), T2, scan_id=scan_id)
+
+    assert count == 2  # the device without a MAC is skipped
+    baseline = load_baseline(conn)
+    assert set(baseline) == {ROUTER.mac, PRINTER.mac}
+    assert baseline[ROUTER.mac].open_ports == {80, 443}
+    assert baseline[ROUTER.mac].checked_ports == {22, 80, 443}
+    assert storage.baseline_saved_at(conn) == T2
+
+
+def test_save_baseline_replaces_by_default(conn):
+    save_baseline(conn, [Host(ROUTER.ip, ROUTER.mac, open_ports={80})], T1)
+    save_baseline(conn, [Host(PRINTER.ip, PRINTER.mac, open_ports={443})], T2)
+
+    assert set(load_baseline(conn)) == {PRINTER.mac}
+
+
+def test_save_baseline_merge_keeps_other_devices(conn):
+    save_baseline(conn, [Host(ROUTER.ip, ROUTER.mac, open_ports={80, 443})], T1)
+    save_baseline(conn, [Host(PRINTER.ip, PRINTER.mac)], T2, merge=True)
+    save_baseline(conn, [Host("192.168.1.2", ROUTER.mac, open_ports={22})], T2, merge=True)
+
+    baseline = load_baseline(conn)
+    assert set(baseline) == {ROUTER.mac, PRINTER.mac}
+    assert baseline[ROUTER.mac].ip == "192.168.1.2"
+    assert baseline[ROUTER.mac].open_ports == {22}  # replaced, not added to
+
+
+def test_save_and_list_alerts(conn):
+    scan_id = save_check(conn)
+    alerts = [
+        Alert(Severity.INFO, AlertKind.DEVICE_OFFLINE, "gone", "192.168.1.5", "aa:aa:aa:aa:aa:aa"),
+        Alert(Severity.CRITICAL, AlertKind.RISKY_SERVICE, "telnet", "192.168.1.1", None, 23),
+    ]
+    save_alerts(conn, scan_id, alerts, T1)
+
+    stored = list_alerts(conn)
+    assert [s.alert for s in reversed(stored)] == alerts
+    assert stored[0].scan_id == scan_id
+    assert stored[0].created_at == T1
+    assert [s.alert.message for s in list_alerts(conn, min_severity=Severity.WARNING)] == ["telnet"]
+    assert len(list_alerts(conn, limit=1)) == 1
+
+
+def test_upgrades_a_version_1_database(tmp_path):
+    """A database from Phase 2 keeps its data and gains the new tables."""
+    path = tmp_path / "netguard.db"
+    old = sqlite3.connect(path)
+    old.executescript(storage.MIGRATIONS[0])
+    old.execute("PRAGMA user_version = 1")
+    old.execute(
+        "INSERT INTO devices VALUES (?, ?, NULL, NULL, ?, ?)",
+        (ROUTER.mac, ROUTER.ip, T1.isoformat(), T1.isoformat()),
+    )
+    old.execute("INSERT INTO scans VALUES (1, '192.168.1.0/24', ?, ?)", (T1.isoformat(),) * 2)
+    old.commit()
+    old.close()
+
+    conn = connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
+    assert [d.mac for d in list_devices(conn)] == [ROUTER.mac]
+    assert get_scan(conn, 1).checked_ports is None
+    assert save_check(conn) == 2
+    conn.close()

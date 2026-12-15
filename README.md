@@ -16,12 +16,13 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Discover devices on the local network with IP, MAC, hostname, and manufacturer (no root needed)
 - Spot randomized (private) MAC addresses used by phones and laptops
 - Save discovered devices and scan history in SQLite
+- Save a **baseline** of your normal network and get alerts when it changes: new devices, devices gone, ports opened or closed
+- Flag risky services (Telnet, FTP, SMB, RDP, VNC, exposed databases, ...) with info / warning / critical severities
+- Keep an alert history
 
 ## Planned Features
 
-- Baseline the network and detect changes (new devices, newly opened ports)
-- Flag risky exposed services
-- Scan history and continuous monitoring
+- Scheduled checks and notifications
 - Web dashboard (FastAPI + React)
 
 ## Getting Started
@@ -49,7 +50,15 @@ netguard update-vendors                    # one-time: download the MAC vendor l
 netguard discover                          # find devices on your /24 network and save them
 netguard discover -n 10.0.0.0/24 --no-save # a specific network, without saving
 netguard devices                           # every device seen so far
+
+netguard check                             # find devices, scan their ports, report alerts
+netguard baseline save                     # mark the latest check as "normal"
+netguard baseline                          # show the baseline
+netguard baseline save --merge             # accept new devices, keep ones that are off
+netguard alerts --severity warning         # alert history
 ```
+
+Typical first run: `netguard check`, look over the devices, then `netguard baseline save`. From then on, `netguard check` tells you what changed.
 
 Example output:
 
@@ -78,6 +87,23 @@ IP              MAC                VENDOR                      HOSTNAME
 
 Found 3 devices in 8.49s
 Saved as scan #1 in /Users/me/.netguard/netguard.db
+
+$ netguard check
+Checking 192.168.1.0/24: finding devices, then scanning 27 ports on each
+
+IP              DEVICE                        OPEN PORTS
+192.168.1.1     router.lan                    53 (dns), 80 (http), 443 (https)
+192.168.1.37    camera.lan                    23 (telnet), 554 (rtsp)
+
+Found 18 devices with 5 open ports in 11.0s
+Compared with the baseline from 2026-12-15 14:39.
+
+CRITICAL  New open port 23 (telnet) on 192.168.1.37 (camera.lan, AltoBeam Inc.): unencrypted login; top target of IoT botnets
+WARNING   New device on the network: 192.168.1.66 (Apple, Inc., 3c:22:fb:00:00:66)
+INFO      Known device not seen: 192.168.1.91 (printer.lan, HP Inc.)
+
+3 alerts: 1 critical, 1 warning, 1 info
+Saved as scan #5
 ```
 
 | Option | Default | Description |
@@ -98,6 +124,8 @@ Saved as scan #1 in /Users/me/.netguard/netguard.db
 | `--db` | `~/.netguard/netguard.db` | Database file (also used by `netguard devices`) |
 | `--no-save` | off | Print the results without saving them |
 
+`netguard check` takes `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones).
+
 NetGuard keeps its database and vendor list in `~/.netguard/`; set `NETGUARD_HOME` to use another folder.
 
 ## Development
@@ -115,11 +143,13 @@ netguard/
 ├── pyproject.toml          # package metadata and dependencies
 ├── src/netguard/
 │   ├── cli.py              # command-line entry point
+│   ├── detector.py         # compare a scan with the baseline, produce alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
 │   ├── host_info.py        # hostname and local IP detection
 │   ├── paths.py            # where NetGuard stores its files
 │   ├── port_scanner.py     # TCP port scanning
-│   ├── storage.py          # SQLite persistence for devices and scans
+│   ├── risk.py             # risky services and severity levels
+│   ├── storage.py          # SQLite: devices, scans, baseline, alerts
 │   └── vendors.py          # MAC address → manufacturer lookup
 ├── tests/                  # unit tests
 └── docs/                   # roadmap, architecture, case study

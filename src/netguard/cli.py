@@ -8,7 +8,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from netguard import __version__, discovery, storage, vendors
+from netguard import __version__, detector, discovery, storage, vendors
+from netguard.detector import Alert, Host
 from netguard.discovery import Device
 from netguard.host_info import HostInfo, get_host_info
 from netguard.port_scanner import (
@@ -18,8 +19,10 @@ from netguard.port_scanner import (
     PortResult,
     PortState,
     parse_ports,
+    scan_hosts,
     scan_ports,
 )
+from netguard.risk import DEFAULT_CHECK_PORTS, Severity
 
 
 def print_host_info(info: HostInfo) -> None:
@@ -66,6 +69,35 @@ def print_stored_devices(devices: list[storage.StoredDevice]) -> None:
             f"{device.ip:<16}{device.mac:<19}{vendor:<28}{hostname:<26}"
             f"{format_time(device.last_seen)}"
         )
+
+
+def host_name(host: Host) -> str:
+    return host.hostname or host.vendor or ""
+
+
+def print_open_ports(hosts: list[Host]) -> None:
+    with_ports = [h for h in hosts if h.open_ports]
+    if not with_ports:
+        print("No open ports found on any device.")
+        return
+    print(f"{'IP':<16}{'DEVICE':<30}OPEN PORTS")
+    for host in with_ports:
+        ports = ", ".join(detector.port_label(p) for p in sorted(host.open_ports))
+        print(f"{host.ip:<16}{shorten(host_name(host), 28):<30}{ports}")
+
+
+def print_alerts(alerts: list[Alert]) -> None:
+    for alert in alerts:
+        print(f"{alert.severity.value.upper():<10}{alert.message}")
+
+
+def alert_summary(alerts: list[Alert]) -> str:
+    counts = {severity: 0 for severity in Severity}
+    for alert in alerts:
+        counts[alert.severity] += 1
+    parts = [f"{counts[s]} {s.value}" for s in reversed(Severity) if counts[s]]
+    noun = "alert" if len(alerts) == 1 else "alerts"
+    return f"{len(alerts)} {noun}: {', '.join(parts)}"
 
 
 def shorten(text: str, width: int) -> str:
@@ -158,20 +190,152 @@ def cmd_discover(args: argparse.Namespace) -> int:
         print("Tip: run 'netguard update-vendors' to show device manufacturers.")
 
     if not args.no_save:
-        db_path = args.db or storage.default_db_path()
-        with closing(storage.connect(db_path)) as conn:
+        path = db_path(args)
+        with closing(storage.connect(path)) as conn:
             scan_id = storage.save_scan(conn, str(network), devices, started_at, finished_at)
-        print(f"Saved as scan #{scan_id} in {db_path}")
+        print(f"Saved as scan #{scan_id} in {path}")
     return 0
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    try:
+        network = args.network or discovery.default_network()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Checking {network}: finding devices, then scanning {len(args.ports)} ports on each\n")
+    started_at = datetime.now(timezone.utc)
+    devices = discovery.discover_devices(network, vendors=vendors.load_vendors())
+    port_results = scan_hosts(
+        [d.ip for d in devices], args.ports, timeout=args.timeout, workers=args.workers
+    )
+    finished_at = datetime.now(timezone.utc)
+
+    hosts = [
+        Host(
+            ip=d.ip,
+            mac=d.mac,
+            hostname=d.hostname,
+            vendor=d.vendor,
+            open_ports={r.port for r in port_results[d.ip] if r.state == PortState.OPEN},
+            checked_ports=set(args.ports),
+        )
+        for d in devices
+    ]
+    print_open_ports(hosts)
+    open_count = sum(len(h.open_ports) for h in hosts)
+    elapsed = (finished_at - started_at).total_seconds()
+    print(f"\nFound {len(devices)} devices with {open_count} open ports in {elapsed:.1f}s")
+
+    with closing(storage.connect(db_path(args))) as conn:
+        baseline = storage.load_baseline(conn)
+        alerts = detector.compare(baseline, hosts)
+        scan_id = storage.save_scan(
+            conn, str(network), devices, started_at, finished_at, args.ports, port_results
+        )
+        storage.save_alerts(conn, scan_id, alerts, finished_at)
+        baseline_time = storage.baseline_saved_at(conn)
+
+    if baseline is None:
+        print("No baseline yet, so only risky services were checked.")
+    else:
+        print(f"Compared with the baseline from {format_time(baseline_time)}.")
+    print()
+    if alerts:
+        print_alerts(alerts)
+        print(f"\n{alert_summary(alerts)}")
+    elif baseline is not None:
+        print("All clear: everything matches the baseline.")
+    else:
+        print("No risky services found.")
+
+    if baseline is None:
+        print(
+            "If every device above is yours, run 'netguard baseline save' to mark this as normal."
+        )
+    print(f"Saved as scan #{scan_id}")
+    return 0
+
+
+def cmd_baseline(args: argparse.Namespace) -> int:
+    if args.action == "save":
+        return baseline_save(args)
+
+    with closing(storage.connect(db_path(args))) as conn:
+        baseline = storage.load_baseline(conn)
+        saved_at = storage.baseline_saved_at(conn)
+    if baseline is None:
+        print("No baseline saved yet. Run 'netguard check', then 'netguard baseline save'.")
+        return 0
+
+    print(f"{'IP':<16}{'MAC':<19}{'DEVICE':<30}OPEN PORTS")
+    for host in sorted(baseline.values(), key=lambda h: ipaddress.ip_address(h.ip)):
+        ports = ", ".join(str(p) for p in sorted(host.open_ports)) or "-"
+        print(f"{host.ip:<16}{host.mac:<19}{shorten(host_name(host), 28):<30}{ports}")
+    print(f"\n{len(baseline)} known devices, baseline last changed {format_time(saved_at)}")
+    return 0
+
+
+def baseline_save(args: argparse.Namespace) -> int:
+    with closing(storage.connect(db_path(args))) as conn:
+        if args.scan is not None:
+            scan = storage.get_scan(conn, args.scan)
+        else:
+            latest = storage.list_scans(conn, limit=1)
+            scan = latest[0] if latest else None
+        if scan is None:
+            which = f"scan #{args.scan}" if args.scan is not None else "any scan"
+            print(f"Error: could not find {which}. Run 'netguard check' first.", file=sys.stderr)
+            return 1
+
+        hosts = storage.load_scan_hosts(conn, scan.id)
+        count = storage.save_baseline(
+            conn, hosts, datetime.now(timezone.utc), scan_id=scan.id, merge=args.merge
+        )
+
+    action = "Added" if args.merge else "Saved"
+    print(
+        f"{action} {count} devices to the baseline "
+        f"from scan #{scan.id} ({format_time(scan.finished_at)})."
+    )
+    if len(hosts) > count:
+        print(f"Skipped {len(hosts) - count} device(s) without a MAC address.")
+    if scan.checked_ports is None:
+        print(
+            "Note: that scan came from 'netguard discover' and did not check ports, so port "
+            "changes on these devices won't be detected. Use 'netguard check' and save again."
+        )
+    return 0
+
+
+def cmd_alerts(args: argparse.Namespace) -> int:
+    with closing(storage.connect(db_path(args))) as conn:
+        stored = storage.list_alerts(conn, limit=args.limit, min_severity=Severity(args.severity))
+    if not stored:
+        print("No alerts yet.")
+        return 0
+
+    print(f"{'TIME':<18}{'SCAN':<7}{'SEVERITY':<10}MESSAGE")
+    for item in stored:
+        print(
+            f"{format_time(item.created_at):<18}{'#' + str(item.scan_id):<7}"
+            f"{item.alert.severity.value.upper():<10}{item.alert.message}"
+        )
+    return 0
+
+
+def db_path(args: argparse.Namespace) -> Path:
+    return args.db or storage.default_db_path()
+
+
 def cmd_devices(args: argparse.Namespace) -> int:
-    db_path = args.db or storage.default_db_path()
-    if not Path(db_path).exists():
+    path = db_path(args)
+    if not path.exists():
         print("No devices saved yet. Run 'netguard discover' first.")
         return 0
 
-    with closing(storage.connect(db_path)) as conn:
+    with closing(storage.connect(path)) as conn:
         devices = storage.list_devices(conn)
         scans = storage.list_scans(conn, limit=1)
 
@@ -268,6 +432,73 @@ def build_parser() -> argparse.ArgumentParser:
     devices = subparsers.add_parser("devices", help="list devices saved by earlier discoveries")
     devices.add_argument("--db", type=Path, help="database file (default: ~/.netguard/netguard.db)")
     devices.set_defaults(func=cmd_devices)
+
+    db_help = "database file (default: ~/.netguard/netguard.db)"
+
+    check = subparsers.add_parser(
+        "check", help="find devices, scan their ports, and compare with the baseline"
+    )
+    check.add_argument(
+        "-n",
+        "--network",
+        type=network_arg,
+        help="network to check, e.g. 192.168.1.0/24 (default: the /24 around this computer)",
+    )
+    check.add_argument(
+        "-p",
+        "--ports",
+        type=port_list,
+        default=DEFAULT_CHECK_PORTS,
+        help=f"ports to scan on each device (default: {len(DEFAULT_CHECK_PORTS)} common and "
+        "risky ports)",
+    )
+    check.add_argument(
+        "--timeout",
+        type=positive_float,
+        default=DEFAULT_TIMEOUT,
+        help="seconds to wait per port (default: %(default)s)",
+    )
+    check.add_argument(
+        "--workers",
+        type=positive_int,
+        default=DEFAULT_WORKERS,
+        help="number of ports to check at the same time (default: %(default)s)",
+    )
+    check.add_argument("--db", type=Path, help=db_help)
+    check.set_defaults(func=cmd_check)
+
+    baseline = subparsers.add_parser(
+        "baseline", help="show the baseline (the known-good network), or save it with 'save'"
+    )
+    baseline.add_argument("--db", type=Path, help=db_help)
+    baseline.set_defaults(func=cmd_baseline)
+    baseline_actions = baseline.add_subparsers(dest="action", metavar="ACTION")
+    baseline_save_parser = baseline_actions.add_parser(
+        "save", help="mark the devices and open ports of a scan as normal"
+    )
+    baseline_save_parser.add_argument(
+        "--scan", type=positive_int, help="scan id to use (default: the latest scan)"
+    )
+    baseline_save_parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="add to the existing baseline instead of replacing it (keeps devices that are off)",
+    )
+    # SUPPRESS: don't overwrite a --db given before "save" with this option's default.
+    baseline_save_parser.add_argument("--db", type=Path, default=argparse.SUPPRESS, help=db_help)
+
+    alerts = subparsers.add_parser("alerts", help="list recent alerts")
+    alerts.add_argument(
+        "--limit", type=positive_int, default=20, help="how many to show (default: %(default)s)"
+    )
+    alerts.add_argument(
+        "--severity",
+        choices=[s.value for s in Severity],
+        default=Severity.INFO.value,
+        help="only show alerts at or above this level (default: %(default)s)",
+    )
+    alerts.add_argument("--db", type=Path, help=db_help)
+    alerts.set_defaults(func=cmd_alerts)
 
     update_vendors = subparsers.add_parser(
         "update-vendors", help="download the MAC address vendor list from the IEEE"

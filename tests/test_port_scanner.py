@@ -2,11 +2,14 @@ import socket
 
 import pytest
 
+from netguard import port_scanner
 from netguard.port_scanner import (
+    PortResult,
     PortState,
     check_port,
     lookup_service,
     parse_ports,
+    scan_hosts,
     scan_ports,
 )
 
@@ -101,3 +104,25 @@ class TestScanPorts:
 
     def test_empty_port_list(self):
         assert scan_ports("127.0.0.1", []) == []
+
+
+class TestScanHosts:
+    def test_groups_results_by_host(self, monkeypatch):
+        def fake_check(host, port, timeout):
+            state = PortState.OPEN if (host, port) == ("10.0.0.2", 80) else PortState.CLOSED
+            return PortResult(port, state)
+
+        monkeypatch.setattr(port_scanner, "check_port", fake_check)
+        results = scan_hosts(["10.0.0.1", "10.0.0.2"], [22, 80], workers=4)
+
+        assert {host: [r.port for r in rs] for host, rs in results.items()} == {
+            "10.0.0.1": [22, 80],
+            "10.0.0.2": [22, 80],
+        }
+        assert results["10.0.0.2"][1].state == PortState.OPEN
+
+    def test_no_hosts(self):
+        assert scan_hosts([], [22]) == {}
+
+    def test_no_ports(self):
+        assert scan_hosts(["10.0.0.1"], []) == {"10.0.0.1": []}

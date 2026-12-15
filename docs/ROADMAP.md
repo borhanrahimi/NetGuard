@@ -31,16 +31,18 @@ Goal: know what is on the local network.
 - [x] Detect randomized / private MAC addresses
 - [x] Persist scans and devices in SQLite (`netguard discover`, `netguard devices`)
 
-## Phase 3 — Change detection ⏳
+## Phase 3 — Change detection ✅
 
 Goal: the core security feature. Alert when the network deviates from normal.
 
-- [ ] Save a **baseline** of known devices and their open ports
-- [ ] Detect new / unknown devices joining the network
-- [ ] Detect newly opened or closed ports
-- [ ] Detect devices going offline
-- [ ] Flag risky services (Telnet, FTP, SMB, RDP, exposed databases)
-- [ ] Severity levels for alerts (info / warning / critical)
+- [x] Save a **baseline** of known devices and their open ports (`netguard baseline save`, `--merge`)
+- [x] Detect new / unknown devices joining the network
+- [x] Detect newly opened or closed ports
+- [x] Detect devices going offline
+- [x] Flag risky services (Telnet, FTP, SMB, RDP, VNC, ADB, Docker API, exposed databases)
+- [x] Severity levels for alerts (info / warning / critical), saved as alert history
+- [x] `netguard check`: discover + port scan + compare in one command
+- [x] Upgrade existing databases in place (schema migrations)
 
 ## Phase 4 — Continuous monitoring ⏳
 

@@ -1,8 +1,8 @@
-"""Save discovery results in a SQLite database.
+"""Save discovery results, port scans, the baseline, and alerts in SQLite.
 
 Devices are identified by MAC address, because IP addresses change with DHCP.
-Every discovery run is also saved as a scan, with the devices seen in it, so
-later phases can compare one scan against another.
+Every run is saved as a scan, with the devices it saw and their open ports, so
+any scan can be compared with the baseline.
 """
 
 import ipaddress
@@ -12,37 +12,87 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from netguard.detector import Alert, AlertKind, Host
 from netguard.discovery import Device
 from netguard.paths import data_dir
+from netguard.port_scanner import PortResult, PortState
+from netguard.risk import Severity
 
-SCHEMA_VERSION = 1
+# Each entry upgrades the database by one version; MIGRATIONS[0] creates version 1.
+# The current version is kept in SQLite's built-in `PRAGMA user_version`. Existing
+# databases are upgraded in place, so saved history is never lost.
+MIGRATIONS = [
+    # Version 1 (Phase 2): devices and discovery scans.
+    """
+    CREATE TABLE devices (
+        mac         TEXT PRIMARY KEY,
+        ip          TEXT NOT NULL,      -- most recent IP address
+        hostname    TEXT,
+        vendor      TEXT,
+        first_seen  TEXT NOT NULL,      -- ISO 8601 timestamps, UTC
+        last_seen   TEXT NOT NULL
+    );
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS devices (
-    mac         TEXT PRIMARY KEY,
-    ip          TEXT NOT NULL,      -- most recent IP address
-    hostname    TEXT,
-    vendor      TEXT,
-    first_seen  TEXT NOT NULL,      -- ISO 8601 timestamps, UTC
-    last_seen   TEXT NOT NULL
-);
+    CREATE TABLE scans (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        network     TEXT NOT NULL,
+        started_at  TEXT NOT NULL,
+        finished_at TEXT NOT NULL
+    );
 
-CREATE TABLE IF NOT EXISTS scans (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    network     TEXT NOT NULL,
-    started_at  TEXT NOT NULL,
-    finished_at TEXT NOT NULL
-);
+    -- Which devices each scan saw. mac is NULL when the MAC could not be read.
+    CREATE TABLE scan_devices (
+        scan_id     INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+        ip          TEXT NOT NULL,
+        mac         TEXT REFERENCES devices(mac),
+        hostname    TEXT,
+        PRIMARY KEY (scan_id, ip)
+    );
+    """,
+    # Version 2 (Phase 3): open ports, the baseline, and alerts.
+    """
+    -- Comma-separated ports this scan checked; NULL if it did not check ports.
+    ALTER TABLE scans ADD COLUMN checked_ports TEXT;
 
--- Which devices each scan saw. mac is NULL when the MAC could not be read.
-CREATE TABLE IF NOT EXISTS scan_devices (
-    scan_id     INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
-    ip          TEXT NOT NULL,
-    mac         TEXT REFERENCES devices(mac),
-    hostname    TEXT,
-    PRIMARY KEY (scan_id, ip)
-);
-"""
+    CREATE TABLE scan_ports (
+        scan_id     INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+        ip          TEXT NOT NULL,
+        port        INTEGER NOT NULL,
+        service     TEXT,
+        PRIMARY KEY (scan_id, ip, port)
+    );
+
+    CREATE TABLE baseline_devices (
+        mac           TEXT PRIMARY KEY,
+        ip            TEXT NOT NULL,
+        hostname      TEXT,
+        vendor        TEXT,
+        checked_ports TEXT NOT NULL,    -- comma-separated, may be empty
+        added_at      TEXT NOT NULL,
+        scan_id       INTEGER REFERENCES scans(id)
+    );
+
+    CREATE TABLE baseline_ports (
+        mac         TEXT NOT NULL REFERENCES baseline_devices(mac) ON DELETE CASCADE,
+        port        INTEGER NOT NULL,
+        PRIMARY KEY (mac, port)
+    );
+
+    CREATE TABLE alerts (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        scan_id     INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+        created_at  TEXT NOT NULL,
+        severity    TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        message     TEXT NOT NULL,
+        ip          TEXT NOT NULL,
+        mac         TEXT,
+        port        INTEGER
+    );
+    """,
+]
+
+SCHEMA_VERSION = len(MIGRATIONS)
 
 
 @dataclass
@@ -62,6 +112,15 @@ class ScanRecord:
     started_at: datetime
     finished_at: datetime
     device_count: int
+    checked_ports: list[int] | None  # None for discovery-only scans
+
+
+@dataclass
+class StoredAlert:
+    id: int
+    scan_id: int
+    created_at: datetime
+    alert: Alert
 
 
 def default_db_path() -> Path:
@@ -69,7 +128,7 @@ def default_db_path() -> Path:
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
-    """Open (and if needed create) the database."""
+    """Open (and if needed create or upgrade) the database."""
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
@@ -80,9 +139,26 @@ def connect(path: Path | str) -> sqlite3.Connection:
     if version > SCHEMA_VERSION:
         conn.close()
         raise RuntimeError(f"database {path} was made by a newer version of NetGuard")
-    conn.executescript(SCHEMA)
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    for number, migration in enumerate(MIGRATIONS[version:], start=version + 1):
+        # BEGIN ... COMMIT makes each upgrade all-or-nothing.
+        try:
+            conn.executescript(f"BEGIN; {migration}; PRAGMA user_version = {number}; COMMIT;")
+        except sqlite3.Error:
+            conn.rollback()
+            conn.close()
+            raise
     return conn
+
+
+def join_ports(ports: Iterable[int]) -> str:
+    return ",".join(str(port) for port in sorted(ports))
+
+
+def split_ports(text: str | None) -> list[int]:
+    return [int(port) for port in text.split(",")] if text else []
+
+
+# --- Scans -------------------------------------------------------------------
 
 
 def save_scan(
@@ -91,13 +167,25 @@ def save_scan(
     devices: Iterable[Device],
     started_at: datetime,
     finished_at: datetime,
+    checked_ports: list[int] | None = None,
+    port_results: dict[str, list[PortResult]] | None = None,
 ) -> int:
-    """Save one discovery run and update the known devices. Returns the scan id."""
+    """Save one run and update the known devices. Returns the scan id.
+
+    checked_ports and port_results (IP -> results) are given when the run also
+    scanned ports; only open ports are stored.
+    """
     seen = finished_at.isoformat()
     with conn:  # one transaction: either everything is saved or nothing is
         cursor = conn.execute(
-            "INSERT INTO scans (network, started_at, finished_at) VALUES (?, ?, ?)",
-            (network, started_at.isoformat(), finished_at.isoformat()),
+            "INSERT INTO scans (network, started_at, finished_at, checked_ports)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                network,
+                started_at.isoformat(),
+                finished_at.isoformat(),
+                None if checked_ports is None else join_ports(checked_ports),
+            ),
         )
         scan_id = cursor.lastrowid
         for device in devices:
@@ -120,6 +208,11 @@ def save_scan(
                 "INSERT INTO scan_devices (scan_id, ip, mac, hostname) VALUES (?, ?, ?, ?)",
                 (scan_id, device.ip, device.mac, device.hostname),
             )
+        for ip, results in (port_results or {}).items():
+            conn.executemany(
+                "INSERT INTO scan_ports (scan_id, ip, port, service) VALUES (?, ?, ?, ?)",
+                [(scan_id, ip, r.port, r.service) for r in results if r.state == PortState.OPEN],
+            )
     return scan_id
 
 
@@ -140,18 +233,30 @@ def list_devices(conn: sqlite3.Connection) -> list[StoredDevice]:
     return sorted(devices, key=lambda d: ipaddress.ip_address(d.ip))
 
 
+SCAN_QUERY = """
+    SELECT scans.*, COUNT(scan_devices.ip) AS device_count
+    FROM scans LEFT JOIN scan_devices ON scan_devices.scan_id = scans.id
+    WHERE {where}
+    GROUP BY scans.id
+    ORDER BY scans.id DESC
+    LIMIT ?
+"""
+
+
 def list_scans(conn: sqlite3.Connection, limit: int = 10) -> list[ScanRecord]:
     """The most recent scans, newest first."""
-    rows = conn.execute(
-        """
-        SELECT scans.*, COUNT(scan_devices.ip) AS device_count
-        FROM scans LEFT JOIN scan_devices ON scan_devices.scan_id = scans.id
-        GROUP BY scans.id
-        ORDER BY scans.id DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+    return fetch_scans(conn, "1 = 1", (), limit)
+
+
+def get_scan(conn: sqlite3.Connection, scan_id: int) -> ScanRecord | None:
+    scans = fetch_scans(conn, "scans.id = ?", (scan_id,), 1)
+    return scans[0] if scans else None
+
+
+def fetch_scans(
+    conn: sqlite3.Connection, where: str, params: tuple, limit: int
+) -> list[ScanRecord]:
+    rows = conn.execute(SCAN_QUERY.format(where=where), (*params, limit)).fetchall()
     return [
         ScanRecord(
             id=row["id"],
@@ -159,6 +264,177 @@ def list_scans(conn: sqlite3.Connection, limit: int = 10) -> list[ScanRecord]:
             started_at=datetime.fromisoformat(row["started_at"]),
             finished_at=datetime.fromisoformat(row["finished_at"]),
             device_count=row["device_count"],
+            checked_ports=None
+            if row["checked_ports"] is None
+            else split_ports(row["checked_ports"]),
+        )
+        for row in rows
+    ]
+
+
+def load_scan_hosts(conn: sqlite3.Connection, scan_id: int) -> list[Host]:
+    """The devices a scan saw, with their open ports, sorted by IP address."""
+    scan = conn.execute("SELECT checked_ports FROM scans WHERE id = ?", (scan_id,)).fetchone()
+    if scan is None:
+        raise ValueError(f"no scan with id {scan_id}")
+    checked = set(split_ports(scan["checked_ports"]))
+
+    rows = conn.execute(
+        """
+        SELECT scan_devices.ip, scan_devices.mac, scan_devices.hostname, devices.vendor
+        FROM scan_devices LEFT JOIN devices ON devices.mac = scan_devices.mac
+        WHERE scan_devices.scan_id = ?
+        """,
+        (scan_id,),
+    ).fetchall()
+    hosts = {
+        row["ip"]: Host(
+            ip=row["ip"],
+            mac=row["mac"],
+            hostname=row["hostname"],
+            vendor=row["vendor"],
+            checked_ports=set(checked),
+        )
+        for row in rows
+    }
+    for row in conn.execute("SELECT ip, port FROM scan_ports WHERE scan_id = ?", (scan_id,)):
+        if row["ip"] in hosts:
+            hosts[row["ip"]].open_ports.add(row["port"])
+    return sorted(hosts.values(), key=lambda h: ipaddress.ip_address(h.ip))
+
+
+# --- Baseline ----------------------------------------------------------------
+
+
+def save_baseline(
+    conn: sqlite3.Connection,
+    hosts: Iterable[Host],
+    added_at: datetime,
+    scan_id: int | None = None,
+    merge: bool = False,
+) -> int:
+    """Make these hosts the known-good state. Returns how many devices were saved.
+
+    With merge=False the old baseline is replaced; with merge=True these hosts are
+    added or updated and every other known device is kept.
+    Hosts without a MAC address are skipped: they can't be recognized later.
+    """
+    count = 0
+    with conn:
+        if not merge:
+            conn.execute("DELETE FROM baseline_devices")
+        for host in hosts:
+            if not host.mac:
+                continue
+            conn.execute(
+                """
+                INSERT INTO baseline_devices
+                    (mac, ip, hostname, vendor, checked_ports, added_at, scan_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (mac) DO UPDATE SET
+                    ip = excluded.ip,
+                    hostname = excluded.hostname,
+                    vendor = excluded.vendor,
+                    checked_ports = excluded.checked_ports,
+                    added_at = excluded.added_at,
+                    scan_id = excluded.scan_id
+                """,
+                (
+                    host.mac,
+                    host.ip,
+                    host.hostname,
+                    host.vendor,
+                    join_ports(host.checked_ports),
+                    added_at.isoformat(),
+                    scan_id,
+                ),
+            )
+            conn.execute("DELETE FROM baseline_ports WHERE mac = ?", (host.mac,))
+            conn.executemany(
+                "INSERT INTO baseline_ports (mac, port) VALUES (?, ?)",
+                [(host.mac, port) for port in sorted(host.open_ports)],
+            )
+            count += 1
+    return count
+
+
+def load_baseline(conn: sqlite3.Connection) -> dict[str, Host] | None:
+    """The baseline as MAC -> Host, or None if no baseline has been saved."""
+    rows = conn.execute("SELECT * FROM baseline_devices").fetchall()
+    if not rows:
+        return None
+    baseline = {
+        row["mac"]: Host(
+            ip=row["ip"],
+            mac=row["mac"],
+            hostname=row["hostname"],
+            vendor=row["vendor"],
+            checked_ports=set(split_ports(row["checked_ports"])),
+        )
+        for row in rows
+    }
+    for row in conn.execute("SELECT mac, port FROM baseline_ports"):
+        baseline[row["mac"]].open_ports.add(row["port"])
+    return baseline
+
+
+def baseline_saved_at(conn: sqlite3.Connection) -> datetime | None:
+    """When the baseline was last changed."""
+    value = conn.execute("SELECT MAX(added_at) FROM baseline_devices").fetchone()[0]
+    return datetime.fromisoformat(value) if value else None
+
+
+# --- Alerts ------------------------------------------------------------------
+
+
+def save_alerts(
+    conn: sqlite3.Connection, scan_id: int, alerts: Iterable[Alert], created_at: datetime
+) -> None:
+    with conn:
+        conn.executemany(
+            """
+            INSERT INTO alerts (scan_id, created_at, severity, kind, message, ip, mac, port)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    scan_id,
+                    created_at.isoformat(),
+                    a.severity.value,
+                    a.kind.value,
+                    a.message,
+                    a.ip,
+                    a.mac,
+                    a.port,
+                )
+                for a in alerts
+            ],
+        )
+
+
+def list_alerts(
+    conn: sqlite3.Connection, limit: int = 20, min_severity: Severity = Severity.INFO
+) -> list[StoredAlert]:
+    """The most recent alerts at or above a severity, newest first."""
+    allowed = [s.value for s in Severity if s.rank >= min_severity.rank]
+    placeholders = ",".join("?" * len(allowed))
+    rows = conn.execute(
+        f"SELECT * FROM alerts WHERE severity IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+        (*allowed, limit),
+    ).fetchall()
+    return [
+        StoredAlert(
+            id=row["id"],
+            scan_id=row["scan_id"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            alert=Alert(
+                severity=Severity(row["severity"]),
+                kind=AlertKind(row["kind"]),
+                message=row["message"],
+                ip=row["ip"],
+                mac=row["mac"],
+                port=row["port"],
+            ),
         )
         for row in rows
     ]

@@ -111,3 +111,25 @@ def scan_ports(
     # threads give a big speedup despite the GIL.
     with ThreadPoolExecutor(max_workers=min(workers, len(ports))) as pool:
         return list(pool.map(lambda port: check_port(host, port, timeout), ports))
+
+
+def scan_hosts(
+    hosts: list[str],
+    ports: list[int],
+    timeout: float = DEFAULT_TIMEOUT,
+    workers: int = DEFAULT_WORKERS,
+) -> dict[str, list[PortResult]]:
+    """Scan the same ports on many hosts, sharing one thread pool across all of them.
+
+    Returns host -> results in port order. One shared pool keeps every worker busy,
+    instead of waiting for the slowest port on one host before starting the next.
+    """
+    tasks = [(host, port) for host in hosts for port in ports]
+    if not tasks:
+        return {host: [] for host in hosts}
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+        results = pool.map(lambda task: check_port(task[0], task[1], timeout), tasks)
+        by_host: dict[str, list[PortResult]] = {host: [] for host in hosts}
+        for (host, _), result in zip(tasks, results, strict=True):
+            by_host[host].append(result)
+    return by_host

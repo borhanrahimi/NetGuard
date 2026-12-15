@@ -47,15 +47,25 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Randomized MACs.** On my home network, 6 of 18 devices (iPhones, iPads, Macs) use private Wi-Fi addresses, which have no manufacturer. These are detected from the "locally administered" bit in the first byte and labeled instead of shown as unknown. They are usually stable per network, but a device that rotates its address will show up as a new device, which Phase 3 has to account for.
 - **Saving atomically.** Each scan is written in one transaction, so a failure never leaves a half-saved scan.
 
+### Phase 3: Change detection
+
+- **Comparing only what was compared.** A naive diff would report every port as "opened" the first time a user scans more ports than the baseline did. Each scan and baseline entry stores the ports it actually checked, and the detector compares only their intersection.
+- **Keeping the logic pure.** `detector.compare` takes plain dataclasses and returns alerts; it never touches the network or the database. That made it easy to unit-test each rule (new device, offline, port opened/closed, risky service, ordering) in isolation.
+- **Schema migrations.** Phase 3 needed new tables in a database people already had. Migrations are a numbered list tracked with `PRAGMA user_version`, each applied inside `BEGIN … COMMIT`, and a test builds a real version-1 database and upgrades it.
+- **Severity is about urgency.** A risky service that *just appeared* is critical, because something changed. An already-known one keeps its rule's severity so it is not forgotten, and routine changes (a phone leaving) are only info.
+- **It found something real.** The first check of my own network flagged MySQL listening on port 3306 on my laptop, reachable from every device on the Wi-Fi.
+
 ### Topics for later phases
 
 - Telling a genuinely new device apart from a known one that rotated its MAC
+- Exit codes and notifications so scheduled checks can alert without anyone watching
 
 ## Results
 
 - **Scan speed (Phase 1):** 1,024 ports on localhost took 1.61s with one worker and 0.38s with 100 workers, about 4× faster. The gain is far larger on real networks, where filtered ports each wait for the full timeout: 1,000 filtered ports at 0.5s would take over 8 minutes one at a time and about 5 seconds with 100 workers.
 - **Device discovery (Phase 2):** a full /24 sweep of my home network found 18 devices in about 8.5s, with vendors for every device that uses a real MAC.
-- **Tests:** 90 unit tests with `pytest`, none of which touch the real network; lint and formatting with `ruff`.
+- **Network check (Phase 3):** 18 devices × 27 ports checked and compared with the baseline in about 11s.
+- **Tests:** 129 unit tests with `pytest`, none of which touch the real network; lint and formatting with `ruff`.
 - *TBD:* screenshots, coverage numbers.
 
 ## What's next

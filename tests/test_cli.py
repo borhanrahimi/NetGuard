@@ -7,6 +7,7 @@ from netguard import cli, discovery, vendors
 from netguard.discovery import Device
 from netguard.host_info import HostInfo
 from netguard.port_scanner import PortResult, PortState
+from netguard.risk import DEFAULT_CHECK_PORTS
 
 
 @pytest.fixture
@@ -187,3 +188,147 @@ def test_update_vendors_offline(monkeypatch, netguard_home, capsys):
     monkeypatch.setattr(vendors, "download_vendors", offline)
     assert cli.main(["update-vendors"]) == 1
     assert "could not update the vendor list" in capsys.readouterr().err
+
+
+# --- check / baseline / alerts -------------------------------------------------
+
+ROUTER = Device("192.168.1.1", "dc:08:da:d2:14:11", "router.lan", "ASKEY COMPUTER CORP")
+CAMERA = Device("192.168.1.37", "fc:fd:71:48:25:31", "camera.lan", "AltoBeam Inc.")
+
+
+@pytest.fixture
+def network(monkeypatch, netguard_home):
+    """A fake network: set .devices and .open_ports, then run netguard check."""
+
+    class FakeNetwork:
+        devices = [ROUTER, CAMERA]
+        open_ports = {ROUTER.ip: {80, 443}, CAMERA.ip: {554}}
+        port_calls = []
+
+    def discover_devices(network, vendors):
+        return list(FakeNetwork.devices)
+
+    def scan_hosts(hosts, ports, timeout, workers):
+        FakeNetwork.port_calls.append({"hosts": hosts, "ports": ports})
+        return {
+            host: [
+                PortResult(
+                    port,
+                    PortState.OPEN
+                    if port in FakeNetwork.open_ports.get(host, ())
+                    else PortState.CLOSED,
+                )
+                for port in ports
+            ]
+            for host in hosts
+        }
+
+    monkeypatch.setattr(discovery, "discover_devices", discover_devices)
+    monkeypatch.setattr(discovery, "default_network", lambda: ip_network("192.168.1.0/24"))
+    monkeypatch.setattr(cli, "scan_hosts", scan_hosts)
+    return FakeNetwork
+
+
+def run(capsys, *args) -> str:
+    assert cli.main(list(args)) == 0
+    return capsys.readouterr().out
+
+
+def test_check_without_baseline(network, capsys):
+    out = run(capsys, "check")
+
+    assert f"scanning {len(DEFAULT_CHECK_PORTS)} ports on each" in out
+    assert "192.168.1.1     router.lan                    80 (http), 443 (https)" in out
+    assert "Found 2 devices with 3 open ports" in out
+    assert "No baseline yet" in out
+    assert "No risky services found." in out
+    assert "run 'netguard baseline save'" in out
+    assert "Saved as scan #1" in out
+    assert network.port_calls[0]["hosts"] == [ROUTER.ip, CAMERA.ip]
+
+
+def test_check_without_baseline_still_flags_risky_services(network, capsys):
+    network.open_ports = {CAMERA.ip: {23}}
+    out = run(capsys, "check")
+    assert "CRITICAL  Risky service 23 (telnet) open on 192.168.1.37" in out
+    assert "1 alert: 1 critical" in out
+
+
+def test_check_after_baseline_all_clear(network, capsys):
+    run(capsys, "check")
+    assert "Saved 2 devices to the baseline from scan #1" in run(capsys, "baseline", "save")
+
+    out = run(capsys, "check")
+    assert "Compared with the baseline" in out
+    assert "All clear" in out
+
+
+def test_check_reports_changes(network, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+
+    intruder = Device("192.168.1.66", "3c:22:fb:00:00:66", None, "Apple, Inc.")
+    network.devices = [ROUTER, intruder]  # camera gone, new device joined
+    network.open_ports = {ROUTER.ip: {80, 443, 23}}  # telnet opened on the router
+    out = run(capsys, "check")
+
+    lines = [line for line in out.splitlines() if line.startswith(("CRITICAL", "WARNING", "INFO"))]
+    assert lines[0].startswith("CRITICAL  New open port 23 (telnet) on 192.168.1.1")
+    assert lines[1].startswith("WARNING   New device on the network: 192.168.1.66")
+    assert lines[2].startswith("INFO      Known device not seen: 192.168.1.37")
+    assert "3 alerts: 1 critical, 1 warning, 1 info" in out
+
+    alerts_out = run(capsys, "alerts", "--severity", "warning")
+    assert "#2" in alerts_out
+    assert "New open port 23" in alerts_out
+    assert "Known device not seen" not in alerts_out
+
+
+def test_check_custom_ports(network, capsys):
+    run(capsys, "check", "-p", "22,80", "-n", "10.0.0.0/24")
+    assert network.port_calls[0]["ports"] == [22, 80]
+
+
+def test_baseline_show(network, capsys):
+    assert "No baseline saved yet" in run(capsys, "baseline")
+
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    out = run(capsys, "baseline")
+    assert "192.168.1.1     dc:08:da:d2:14:11  router.lan                    80, 443" in out
+    assert "2 known devices" in out
+
+
+def test_baseline_save_merge_and_scan_id(network, capsys):
+    run(capsys, "check")  # scan 1: router + camera
+    network.devices = [ROUTER]
+    run(capsys, "check")  # scan 2: router only
+
+    run(capsys, "baseline", "save")  # from scan 2
+    assert "1 known devices" in run(capsys, "baseline")
+
+    assert "Added 2 devices" in run(capsys, "baseline", "save", "--scan", "1", "--merge")
+    assert "2 known devices" in run(capsys, "baseline")
+
+
+def test_baseline_save_without_scans(netguard_home, capsys):
+    assert cli.main(["baseline", "save"]) == 1
+    assert "Run 'netguard check' first" in capsys.readouterr().err
+
+
+def test_baseline_save_unknown_scan(network, capsys):
+    run(capsys, "check")
+    assert cli.main(["baseline", "save", "--scan", "9"]) == 1
+    assert "could not find scan #9" in capsys.readouterr().err
+
+
+def test_baseline_from_discover_scan_warns_about_ports(fake_discover, capsys):
+    run(capsys, "discover")
+    out = run(capsys, "baseline", "save")
+    assert "Saved 1 devices" in out
+    assert "Skipped 1 device(s) without a MAC address" in out
+    assert "did not check ports" in out
+
+
+def test_alerts_empty(netguard_home, capsys):
+    assert "No alerts yet." in run(capsys, "alerts")
