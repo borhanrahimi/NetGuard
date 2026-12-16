@@ -57,7 +57,7 @@ def device_records(conn: sqlite3.Connection) -> list[dict]:
 
 
 def alert_records(conn: sqlite3.Connection) -> list[dict]:
-    """Every alert, oldest first."""
+    """Every alert, oldest scan first."""
     return [
         {
             "id": item.id,
@@ -70,7 +70,7 @@ def alert_records(conn: sqlite3.Connection) -> list[dict]:
             "port": item.alert.port,
             "message": item.alert.message,
         }
-        for item in reversed(storage.list_alerts(conn, limit=-1))
+        for item in sorted(storage.list_alerts(conn, limit=-1), key=lambda a: a.id)
     ]
 
 

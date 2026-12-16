@@ -128,11 +128,16 @@ def default_db_path() -> Path:
     return data_dir() / "netguard.db"
 
 
-def connect(path: Path | str) -> sqlite3.Connection:
-    """Open (and if needed create or upgrade) the database."""
+def connect(path: Path | str, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Open (and if needed create or upgrade) the database.
+
+    check_same_thread=False lets a connection move between threads, as long as only
+    one thread uses it at a time (the web API opens it in one worker thread and
+    uses it in another).
+    """
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
 
@@ -306,6 +311,35 @@ def load_scan_hosts(conn: sqlite3.Connection, scan_id: int) -> list[Host]:
     return sorted(hosts.values(), key=lambda h: ipaddress.ip_address(h.ip))
 
 
+def latest_open_ports(conn: sqlite3.Connection) -> dict[str, list[int]]:
+    """MAC -> open ports from the newest port-checking scan that saw each device.
+
+    Devices that were never port-checked are missing from the result.
+    """
+    rows = conn.execute(
+        """
+        WITH latest AS (
+            SELECT scan_devices.mac, MAX(scan_devices.scan_id) AS scan_id
+            FROM scan_devices JOIN scans ON scans.id = scan_devices.scan_id
+            WHERE scans.checked_ports IS NOT NULL AND scan_devices.mac IS NOT NULL
+            GROUP BY scan_devices.mac
+        )
+        SELECT latest.mac, scan_ports.port
+        FROM latest
+        JOIN scan_devices
+            ON scan_devices.scan_id = latest.scan_id AND scan_devices.mac = latest.mac
+        LEFT JOIN scan_ports
+            ON scan_ports.scan_id = latest.scan_id AND scan_ports.ip = scan_devices.ip
+        """
+    ).fetchall()
+    ports: dict[str, list[int]] = {}
+    for row in rows:
+        ports.setdefault(row["mac"], [])
+        if row["port"] is not None:
+            ports[row["mac"]].append(row["port"])
+    return {mac: sorted(found) for mac, found in ports.items()}
+
+
 # --- Baseline ----------------------------------------------------------------
 
 
@@ -427,14 +461,26 @@ def save_alerts(
 
 
 def list_alerts(
-    conn: sqlite3.Connection, limit: int = 20, min_severity: Severity = Severity.INFO
+    conn: sqlite3.Connection,
+    limit: int = 20,
+    min_severity: Severity = Severity.INFO,
+    scan_id: int | None = None,
 ) -> list[StoredAlert]:
-    """The most recent alerts at or above a severity, newest first (limit=-1: all)."""
+    """The most recent alerts at or above a severity (limit=-1: all).
+
+    Newest scan first; within a scan, in the order they were raised (most severe
+    first, as the detector sorts them). With scan_id, only that scan's alerts.
+    """
     allowed = [s.value for s in Severity if s.rank >= min_severity.rank]
     placeholders = ",".join("?" * len(allowed))
+    where = f"severity IN ({placeholders})"
+    params: list = list(allowed)
+    if scan_id is not None:
+        where += " AND scan_id = ?"
+        params.append(scan_id)
     rows = conn.execute(
-        f"SELECT * FROM alerts WHERE severity IN ({placeholders}) ORDER BY id DESC LIMIT ?",
-        (*allowed, limit),
+        f"SELECT * FROM alerts WHERE {where} ORDER BY scan_id DESC, id ASC LIMIT ?",
+        (*params, limit),
     ).fetchall()
     return [
         StoredAlert(

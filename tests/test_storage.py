@@ -202,7 +202,7 @@ def test_save_and_list_alerts(conn):
     save_alerts(conn, scan_id, alerts, T1)
 
     stored = list_alerts(conn)
-    assert [s.alert for s in reversed(stored)] == alerts
+    assert [s.alert for s in stored] == alerts  # in the order the detector raised them
     assert stored[0].scan_id == scan_id
     assert stored[0].created_at == T1
     assert [s.alert.message for s in list_alerts(conn, min_severity=Severity.WARNING)] == ["telnet"]
@@ -243,3 +243,14 @@ def test_scan_alert_count(conn):
     save_alerts(conn, scan_id, [Alert(Severity.INFO, AlertKind.PORT_CLOSED, "x", "1.1.1.1")], T1)
     assert get_scan(conn, scan_id).alert_count == 1
     assert list_scans(conn, limit=-1)[0].alert_count == 1
+
+
+def test_alerts_newest_scan_first(conn):
+    old, new = save_check(conn), save_check(conn, at=T2)
+    save_alerts(
+        conn, old, [Alert(Severity.CRITICAL, AlertKind.RISKY_SERVICE, "old", "1.1.1.1")], T1
+    )
+    save_alerts(conn, new, [Alert(Severity.INFO, AlertKind.PORT_CLOSED, "new", "1.1.1.1")], T2)
+
+    assert [a.alert.message for a in list_alerts(conn)] == ["new", "old"]
+    assert [a.alert.message for a in list_alerts(conn, limit=1)] == ["new"]

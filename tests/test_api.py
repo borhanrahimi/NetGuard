@@ -1,0 +1,201 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+pytest.importorskip("fastapi")  # the web extras are optional
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from netguard.api import create_app  # noqa: E402
+from netguard.detector import Alert, AlertKind  # noqa: E402
+from netguard.discovery import Device  # noqa: E402
+from netguard.port_scanner import PortResult, PortState  # noqa: E402
+from netguard.risk import Severity  # noqa: E402
+from netguard.storage import (  # noqa: E402
+    connect,
+    list_scans,
+    load_scan_hosts,
+    save_alerts,
+    save_baseline,
+    save_scan,
+)
+
+T1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+T2 = T1 + timedelta(hours=1)
+
+ROUTER = Device("192.168.1.1", "dc:08:da:d2:14:11", "router.lan", "ASKEY COMPUTER CORP")
+CAMERA = Device("192.168.1.37", "fc:fd:71:48:25:31", "camera.lan", "AltoBeam Inc.")
+PHONE = Device("192.168.1.68", "ce:73:6d:1e:05:a7", "iphone.lan", "(randomized MAC)")
+
+
+def open_ports(*ports):
+    return [PortResult(p, PortState.OPEN) for p in ports]
+
+
+@pytest.fixture
+def db(tmp_path):
+    """Scan 1: router + camera, saved as the baseline. Scan 2: camera gone, phone new,
+    telnet open on the router."""
+    path = tmp_path / "netguard.db"
+    conn = connect(path)
+    first = save_scan(
+        conn,
+        "192.168.1.0/24",
+        [ROUTER, CAMERA],
+        T1,
+        T1,
+        [23, 80, 443, 554],
+        {ROUTER.ip: open_ports(80, 443), CAMERA.ip: open_ports(554)},
+    )
+    save_baseline(conn, load_scan_hosts(conn, first), T1, scan_id=first)
+    second = save_scan(
+        conn,
+        "192.168.1.0/24",
+        [ROUTER, PHONE],
+        T2,
+        T2,
+        [23, 80, 443, 554],
+        {ROUTER.ip: open_ports(23, 80, 443)},
+    )
+    save_alerts(
+        conn,
+        second,
+        [
+            Alert(Severity.CRITICAL, AlertKind.PORT_OPENED, "telnet", ROUTER.ip, ROUTER.mac, 23),
+            Alert(Severity.WARNING, AlertKind.NEW_DEVICE, "phone", PHONE.ip, PHONE.mac),
+            Alert(Severity.INFO, AlertKind.DEVICE_OFFLINE, "camera", CAMERA.ip, CAMERA.mac),
+        ],
+        T2,
+    )
+    conn.close()
+    return path
+
+
+@pytest.fixture
+def client(db, tmp_path):
+    return TestClient(create_app(db, dashboard_dir=tmp_path / "no-dashboard"))
+
+
+def test_health(client):
+    assert client.get("/api/health").json()["status"] == "ok"
+
+
+def test_summary(client):
+    summary = client.get("/api/summary").json()
+
+    assert summary["latest_scan"]["id"] == 2
+    assert summary["known_devices"] == 3
+    assert summary["online_devices"] == 2
+    assert summary["baseline_devices"] == 2
+    assert summary["open_ports"] == 3  # router's 23, 80, 443; the phone has none
+    assert summary["latest_alerts"] == {"info": 1, "warning": 1, "critical": 1}
+
+
+def test_summary_empty_database(tmp_path):
+    client = TestClient(create_app(tmp_path / "empty.db", dashboard_dir=tmp_path))
+    summary = client.get("/api/summary").json()
+    assert summary["latest_scan"] is None
+    assert summary["known_devices"] == 0
+    assert summary["baseline_saved_at"] is None
+
+
+def test_devices(client):
+    devices = {d["mac"]: d for d in client.get("/api/devices").json()}
+
+    router = devices[ROUTER.mac]
+    assert router["online"] is True
+    assert router["in_baseline"] is True
+    assert [p["port"] for p in router["open_ports"]] == [23, 80, 443]
+    assert router["open_ports"][0] == {
+        "port": 23,
+        "service": "telnet",
+        "risk": "critical",
+        "risk_reason": "unencrypted login; top target of IoT botnets",
+    }
+    assert router["open_ports"][1]["risk"] is None
+
+    camera = devices[CAMERA.mac]
+    assert camera["online"] is False
+    assert [p["port"] for p in camera["open_ports"]] == [554]  # from its last check
+
+    phone = devices[PHONE.mac]
+    assert phone["in_baseline"] is False
+    assert phone["open_ports"] == []
+
+
+def test_scans(client):
+    scans = client.get("/api/scans").json()
+    assert [s["id"] for s in scans] == [2, 1]
+    assert scans[0]["alert_count"] == 3
+    assert scans[0]["checked_ports"] == [23, 80, 443, 554]
+    assert len(client.get("/api/scans?limit=1").json()) == 1
+
+
+def test_scan_detail(client):
+    scan = client.get("/api/scans/2").json()
+    assert [h["ip"] for h in scan["hosts"]] == [ROUTER.ip, PHONE.ip]
+    assert [a["severity"] for a in scan["alerts"]] == ["critical", "warning", "info"]
+
+
+def test_scan_not_found(client):
+    response = client.get("/api/scans/99")
+    assert response.status_code == 404
+
+
+def test_alerts(client):
+    alerts = client.get("/api/alerts").json()
+    assert [a["kind"] for a in alerts] == ["port_opened", "new_device", "device_offline"]
+    assert alerts[0]["port"] == 23
+
+    critical = client.get("/api/alerts?severity=critical").json()
+    assert [a["message"] for a in critical] == ["telnet"]
+
+
+@pytest.mark.parametrize("query", ["severity=urgent", "limit=0", "limit=abc"])
+def test_bad_queries_are_rejected(client, query):
+    assert client.get(f"/api/alerts?{query}").status_code == 422
+
+
+def test_baseline(client):
+    baseline = client.get("/api/baseline").json()
+    assert [b["ip"] for b in baseline] == [ROUTER.ip, CAMERA.ip]
+    assert [p["port"] for p in baseline[0]["open_ports"]] == [80, 443]
+
+
+def test_api_is_read_only(client):
+    assert client.post("/api/baseline").status_code == 405
+    assert client.delete("/api/scans/1").status_code == 405
+
+
+def test_page_when_dashboard_not_built(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "npm run build" in response.text
+
+
+def test_serves_built_dashboard(db, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<div id='root'></div>")
+    client = TestClient(create_app(db, dashboard_dir=dist))
+
+    assert "id='root'" in client.get("/").text
+    assert client.get("/api/health").status_code == 200  # the API still wins for /api
+
+
+def test_openapi_docs(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    assert {"/api/devices", "/api/alerts", "/api/scans", "/api/summary"} <= set(paths)
+
+
+def test_connection_can_move_between_threads(db):
+    """Regression: FastAPI opened the connection in one thread and used it in another."""
+    import threading
+
+    conn = connect(db, check_same_thread=False)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(len(list_scans(conn))))
+    thread.start()
+    thread.join()
+    conn.close()
+    assert result == [2]

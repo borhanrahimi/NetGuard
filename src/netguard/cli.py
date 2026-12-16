@@ -466,6 +466,30 @@ def cmd_alerts(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        import uvicorn
+
+        from netguard.api import create_app
+    except ImportError:
+        print(
+            "Error: the dashboard needs the web extras. Install them with:\n"
+            '  pip install -e ".[web]"',
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"Warning: listening on {args.host}. The dashboard has no login, so anyone who can "
+            "reach this address can see your devices and alerts.",
+            file=sys.stderr,
+        )
+    print(f"NetGuard dashboard: http://{args.host}:{args.port}  (API docs: /docs, Ctrl+C to stop)")
+    uvicorn.run(create_app(db_path(args)), host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 def db_path(args: argparse.Namespace) -> Path:
     return args.db or storage.default_db_path()
 
@@ -699,6 +723,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     alerts.add_argument("--db", type=Path, help=db_help)
     alerts.set_defaults(func=cmd_alerts)
+
+    serve = subparsers.add_parser("serve", help="start the web dashboard and REST API")
+    serve.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="address to listen on (default: %(default)s, only this computer)",
+    )
+    serve.add_argument(
+        "--port", type=positive_int, default=8000, help="port to listen on (default: %(default)s)"
+    )
+    serve.add_argument("--db", type=Path, help=db_help)
+    serve.set_defaults(func=cmd_serve)
 
     update_vendors = subparsers.add_parser(
         "update-vendors", help="download the MAC address vendor list from the IEEE"
