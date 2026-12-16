@@ -39,7 +39,7 @@ flowchart LR
 | `risk` | Table of risky ports with a severity and a plain-language reason | Done |
 | `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
 | `export` | History as JSON or CSV | Done |
-| `cli` | `info`, `scan`, `discover`, `devices`, `check`, `watch`, `baseline`, `alerts`, `history`, `export`, `update-vendors` (argparse) | Done |
+| `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `web` (serve); each registers its own subcommands | Done |
 | `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
 | `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 

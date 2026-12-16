@@ -160,6 +160,13 @@ def latest_scan(conn: sqlite3.Connection) -> storage.ScanRecord | None:
     return scans[0] if scans else None
 
 
+def online_macs(conn: sqlite3.Connection, latest: storage.ScanRecord | None) -> set[str]:
+    """MAC addresses seen in the latest scan."""
+    if latest is None:
+        return set()
+    return {h.mac for h in storage.load_scan_hosts(conn, latest.id) if h.mac}
+
+
 # --- App ---------------------------------------------------------------------------
 
 
@@ -187,7 +194,7 @@ def create_app(db_path: Path | None = None, dashboard_dir: Path = DASHBOARD_DIR)
     @app.get("/api/summary")
     def summary(conn: Conn) -> Summary:
         latest = latest_scan(conn)
-        online = {h.mac for h in storage.load_scan_hosts(conn, latest.id)} if latest else set()
+        online = online_macs(conn, latest)
         ports = storage.latest_open_ports(conn)
         baseline = storage.load_baseline(conn) or {}
         counts = {severity: 0 for severity in Severity}
@@ -198,17 +205,16 @@ def create_app(db_path: Path | None = None, dashboard_dir: Path = DASHBOARD_DIR)
             version=__version__,
             latest_scan=scan_model(latest) if latest else None,
             known_devices=len(storage.list_devices(conn)),
-            online_devices=len(online - {None}),
+            online_devices=len(online),
             baseline_devices=len(baseline),
             baseline_saved_at=storage.baseline_saved_at(conn),
-            open_ports=sum(len(ports.get(mac, [])) for mac in online if mac),
+            open_ports=sum(len(ports.get(mac, [])) for mac in online),
             latest_alerts=counts,
         )
 
     @app.get("/api/devices")
     def devices(conn: Conn) -> list[Device]:
-        latest = latest_scan(conn)
-        online = {h.mac for h in storage.load_scan_hosts(conn, latest.id)} if latest else set()
+        online = online_macs(conn, latest_scan(conn))
         baseline = storage.load_baseline(conn) or {}
         ports = storage.latest_open_ports(conn)
         return [

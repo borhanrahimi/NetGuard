@@ -1,10 +1,13 @@
+import argparse
 import json
+import time
 import urllib.error
 from ipaddress import ip_network
 
 import pytest
 
-from netguard import cli, discovery, vendors
+from netguard import cli, discovery, host_info, notify, port_scanner, vendors
+from netguard.cli.common import interval
 from netguard.discovery import Device
 from netguard.host_info import HostInfo
 from netguard.port_scanner import PortResult, PortState
@@ -24,7 +27,7 @@ def fake_scan(monkeypatch):
             PortResult(81, PortState.FILTERED, None),
         ]
 
-    monkeypatch.setattr(cli, "scan_ports", scan_ports)
+    monkeypatch.setattr(port_scanner, "scan_ports", scan_ports)
     return calls
 
 
@@ -34,7 +37,7 @@ def test_no_command_prints_help(capsys):
 
 
 def test_info(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "get_host_info", lambda: HostInfo("my-laptop", "192.168.1.43"))
+    monkeypatch.setattr(host_info, "get_host_info", lambda: HostInfo("my-laptop", "192.168.1.43"))
 
     assert cli.main(["info"]) == 0
     out = capsys.readouterr().out
@@ -43,7 +46,7 @@ def test_info(monkeypatch, capsys):
 
 
 def test_info_without_ip(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "get_host_info", lambda: HostInfo("my-laptop", None))
+    monkeypatch.setattr(host_info, "get_host_info", lambda: HostInfo("my-laptop", None))
 
     assert cli.main(["info"]) == 0
     assert "Unable to detect local IP address." in capsys.readouterr().out
@@ -226,7 +229,7 @@ def network(monkeypatch, netguard_home):
 
     monkeypatch.setattr(discovery, "discover_devices", discover_devices)
     monkeypatch.setattr(discovery, "default_network", lambda: ip_network("192.168.1.0/24"))
-    monkeypatch.setattr(cli, "scan_hosts", scan_hosts)
+    monkeypatch.setattr(port_scanner, "scan_hosts", scan_hosts)
     return FakeNetwork
 
 
@@ -349,14 +352,14 @@ def sent(monkeypatch):
         def send(self, notification):
             notifications.append(notification)
 
-    monkeypatch.setattr(cli.notify, "DesktopNotifier", Recorder)
+    monkeypatch.setattr(notify, "DesktopNotifier", Recorder)
     return notifications
 
 
 @pytest.fixture
 def no_sleep(monkeypatch):
     sleeps = []
-    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     return sleeps
 
 
@@ -424,7 +427,7 @@ def test_watch_notifies_only_new_alerts(network, monkeypatch, sent, capsys):
         if len(sleeps) == 2:  # before the third check, a second risky port opens
             network.open_ports = {CAMERA.ip: {23, 6379}}
 
-    monkeypatch.setattr(cli.time, "sleep", sleep)
+    monkeypatch.setattr(time, "sleep", sleep)
     run(capsys, "watch", "--count", "3", "--desktop")
 
     assert [len(n.alerts) for n in sent] == [1, 1]  # telnet once, then only redis
@@ -451,7 +454,7 @@ def test_watch_stops_on_ctrl_c(network, monkeypatch, capsys):
     def interrupt(seconds):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli.time, "sleep", interrupt)
+    monkeypatch.setattr(time, "sleep", interrupt)
     assert "Stopped watching." in run(capsys, "watch")
 
 
@@ -459,13 +462,13 @@ def test_watch_stops_on_ctrl_c(network, monkeypatch, capsys):
     "value, seconds", [("90", 90), ("30s", 30), ("15m", 900), ("2h", 7200), (" 1H ", 3600)]
 )
 def test_interval(value, seconds):
-    assert cli.interval(value) == seconds
+    assert interval(value) == seconds
 
 
 @pytest.mark.parametrize("value", ["", "5", "abc", "1d", "-5m", "1.5h"])
 def test_bad_interval(value):
-    with pytest.raises(cli.argparse.ArgumentTypeError):
-        cli.interval(value)
+    with pytest.raises(argparse.ArgumentTypeError):
+        interval(value)
 
 
 def test_history(network, capsys):

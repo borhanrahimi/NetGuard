@@ -23,6 +23,18 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Browse scan history and export scans, devices, and alerts as JSON or CSV
 - Web dashboard (React) and REST API (FastAPI): devices, alert timeline, scan history
 
+## Planned Features
+
+- CI, Docker image, and demo screenshots
+- ARP spoofing (man-in-the-middle) detection and an "accepted risks" list
+- Better device names (mDNS / Bonjour), custom device names, and baselines for several networks
+- Dashboard login, a "Trust this device" button, charts over time, and a phone-friendly layout
+- Software version detection and warnings about known vulnerabilities (CVEs)
+- UPnP router exposure check, certificate checks, and weekly email reports
+- Install with `pipx install netguard` and run as a background service
+
+See the [roadmap](docs/ROADMAP.md) for details.
+
 ## Getting Started
 
 Requires Python 3.10+.
@@ -190,7 +202,7 @@ netguard/
 ├── pyproject.toml          # package metadata and dependencies
 ├── src/netguard/
 │   ├── api.py              # read-only REST API (FastAPI) + serves the dashboard
-│   ├── cli.py              # command-line entry point
+│   ├── cli/                # the `netguard` command, one module per command group
 │   ├── detector.py         # compare a scan with the baseline, produce alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
 │   ├── export.py           # JSON / CSV export of history
@@ -208,9 +220,14 @@ netguard/
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md): what changed in each version
 - [Roadmap](docs/ROADMAP.md): phases and progress
 - [Architecture](docs/ARCHITECTURE.md): design, components, and key decisions
 - [Case Study](docs/CASE_STUDY.md): the problem, approach, and lessons learned
+
+## License
+
+[MIT](LICENSE)
 
 ## Responsible Use
 

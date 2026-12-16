@@ -1,14 +1,39 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "netguard"
-version = "0.1.0"
-description = "Lightweight network monitoring and security tool"
+dynamic = ["version"]  # read from netguard/__init__.py, so it is set in one place
+description = "Lightweight network monitoring and security tool for home and small-office networks"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Borhan Rahimi" }]
+keywords = ["network", "security", "monitoring", "port-scanner", "device-discovery"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: System Administrators",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Networking :: Monitoring",
+    "Topic :: Security",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/borhanrahimi/NetGuard"
+Repository = "https://github.com/borhanrahimi/NetGuard"
+Issues = "https://github.com/borhanrahimi/NetGuard/issues"
+Changelog = "https://github.com/borhanrahimi/NetGuard/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # The web dashboard (`netguard serve`); the command-line tool works without it.
@@ -17,6 +42,9 @@ dev = ["pytest", "ruff", "httpx2", "netguard[web]"]
 
 [project.scripts]
 netguard = "netguard.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "netguard.__version__" }
 
 [tool.setuptools.package-data]
 # The built React dashboard (see frontend/), shipped inside the package.

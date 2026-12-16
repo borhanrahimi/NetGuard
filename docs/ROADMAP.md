@@ -61,6 +61,51 @@ Goal: the core security feature. Alert when the network deviates from normal.
 ## Phase 6 — Production polish ⏳
 
 - [ ] CI with GitHub Actions (tests + lint on every push)
+- [ ] Test on every supported Python version (3.10 – 3.13)
+- [ ] Lint and format the dashboard code (ESLint / Prettier) in CI
+- [ ] Test coverage report
 - [ ] Docker image
 - [ ] Demo screenshots / GIF in the README
 - [ ] Finalize the [case study](CASE_STUDY.md)
+
+## Phase 7 — Smarter alerts ⏳
+
+Goal: catch real attacks, and stop repeating alerts the user has already accepted.
+
+- [ ] Detect ARP spoofing (possible man-in-the-middle): the router's MAC address changes, or one MAC claims several IPs
+- [ ] "Accepted risks" list: mark a specific alert (e.g. MySQL on my laptop) as known so it stops warning
+- [ ] Learn when each device is usually online and flag unusual activity (e.g. the printer at 3 AM)
+
+## Phase 8 — Better device identity ⏳
+
+Goal: fewer "Unknown device" rows and fewer false "new device" alerts.
+
+- [ ] Discover device names and types over mDNS / Bonjour (printers, TVs, speakers)
+- [ ] Let users give devices their own names (e.g. "Living room speaker")
+- [ ] Recognize a known device whose randomized MAC address changed (match by hostname)
+- [ ] Separate baselines for several networks (home, office), picked automatically
+
+## Phase 9 — Dashboard actions ⏳
+
+Goal: manage the network from the browser, not only the terminal.
+
+- [ ] Login for the dashboard (required before any action that changes data)
+- [ ] "Trust this device" button to add a device to the baseline
+- [ ] Rename devices from the dashboard
+- [ ] Charts over time: devices online and alerts per day
+- [ ] Phone-friendly layout
+
+## Phase 10 — Deeper security checks ⏳
+
+Goal: not just which ports are open, but whether what runs on them is safe.
+
+- [ ] Identify the software and version behind open ports (service banners)
+- [ ] Warn about outdated software with known vulnerabilities (CVE lookup)
+- [ ] Detect devices that opened ports on the router to the internet (UPnP)
+- [ ] Warn about HTTPS certificates that are expired, about to expire, or self-signed
+- [ ] Weekly summary report by email
+
+## Phase 11 — Easy install ⏳
+
+- [ ] Publish on PyPI (`pipx install netguard`)
+- [ ] Run as a background service that starts with the computer (launchd / systemd)
