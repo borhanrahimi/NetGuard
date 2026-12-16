@@ -1,3 +1,4 @@
+import json
 import urllib.error
 from ipaddress import ip_network
 
@@ -205,7 +206,7 @@ def network(monkeypatch, netguard_home):
         open_ports = {ROUTER.ip: {80, 443}, CAMERA.ip: {554}}
         port_calls = []
 
-    def discover_devices(network, vendors):
+    def discover_devices(network, **options):
         return list(FakeNetwork.devices)
 
     def scan_hosts(hosts, ports, timeout, workers):
@@ -332,3 +333,164 @@ def test_baseline_from_discover_scan_warns_about_ports(fake_discover, capsys):
 
 def test_alerts_empty(netguard_home, capsys):
     assert "No alerts yet." in run(capsys, "alerts")
+
+
+# --- Phase 4: watch, notifications, history, export -----------------------------
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    """Capture notifications instead of sending them."""
+    notifications = []
+
+    class Recorder:
+        name = "desktop"
+
+        def send(self, notification):
+            notifications.append(notification)
+
+    monkeypatch.setattr(cli.notify, "DesktopNotifier", Recorder)
+    return notifications
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_check_fail_on(network, capsys):
+    network.open_ports = {CAMERA.ip: {445}}  # smb: a warning
+    assert cli.main(["check", "--fail-on", "critical"]) == 0
+    assert cli.main(["check", "--fail-on", "warning"]) == 1
+
+
+def test_check_notifies_desktop(network, sent, capsys):
+    network.open_ports = {CAMERA.ip: {23}}
+    out = run(capsys, "check", "--desktop")
+
+    assert "Notified (desktop) about 1 alert(s)." in out
+    [notification] = sent
+    assert "1 critical" in notification.title
+
+
+def test_check_notify_level(network, sent, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    network.devices = [ROUTER]  # camera offline: only an info alert
+
+    run(capsys, "check", "--desktop")
+    assert sent == []
+    run(capsys, "check", "--desktop", "--notify-level", "info")
+    assert len(sent) == 1
+
+
+def test_check_bad_notification_settings_fail_before_scanning(network, monkeypatch, capsys):
+    monkeypatch.delenv("NETGUARD_SMTP_HOST", raising=False)
+    assert cli.main(["check", "--email", "me@example.com"]) == 2
+    assert "NETGUARD_SMTP_HOST" in capsys.readouterr().err
+    assert network.port_calls == []
+
+
+def test_check_on_another_network_skips_the_baseline(network, monkeypatch, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+
+    network.devices = [Device("10.0.0.5", "3c:22:fb:00:00:05", "cafe.lan", None)]
+    out = run(capsys, "check", "-n", "10.0.0.0/24")
+
+    assert "The baseline is for 192.168.1.0/24, not this network" in out
+    assert "New device" not in out
+    assert "Known device not seen" not in out
+
+
+def test_watch_runs_count_times(network, no_sleep, capsys):
+    out = run(capsys, "watch", "--interval", "5m", "--count", "3")
+
+    assert "one check every 5m" in out
+    assert out.count("=== Check") == 3
+    assert no_sleep == [300, 300]  # no sleep after the last check
+    assert "Saved as scan #3" in out
+    assert "OPEN PORTS" not in out  # watch keeps each check short
+
+
+def test_watch_notifies_only_new_alerts(network, monkeypatch, sent, capsys):
+    network.open_ports = {CAMERA.ip: {23}}
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:  # before the third check, a second risky port opens
+            network.open_ports = {CAMERA.ip: {23, 6379}}
+
+    monkeypatch.setattr(cli.time, "sleep", sleep)
+    run(capsys, "watch", "--count", "3", "--desktop")
+
+    assert [len(n.alerts) for n in sent] == [1, 1]  # telnet once, then only redis
+    assert "6379" in sent[1].body
+
+
+def test_watch_keeps_going_after_an_error(network, no_sleep, monkeypatch, capsys):
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("could not detect the local IP address")
+        return ip_network("192.168.1.0/24")
+
+    monkeypatch.setattr(discovery, "default_network", flaky)
+    assert cli.main(["watch", "--count", "2"]) == 0
+    captured = capsys.readouterr()
+    assert "could not detect the local IP address" in captured.err
+    assert "Saved as scan #1" in captured.out
+
+
+def test_watch_stops_on_ctrl_c(network, monkeypatch, capsys):
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", interrupt)
+    assert "Stopped watching." in run(capsys, "watch")
+
+
+@pytest.mark.parametrize(
+    "value, seconds", [("90", 90), ("30s", 30), ("15m", 900), ("2h", 7200), (" 1H ", 3600)]
+)
+def test_interval(value, seconds):
+    assert cli.interval(value) == seconds
+
+
+@pytest.mark.parametrize("value", ["", "5", "abc", "1d", "-5m", "1.5h"])
+def test_bad_interval(value):
+    with pytest.raises(cli.argparse.ArgumentTypeError):
+        cli.interval(value)
+
+
+def test_history(network, capsys):
+    assert "No scans yet" in run(capsys, "history")
+
+    run(capsys, "discover")
+    network.open_ports = {CAMERA.ip: {23}}
+    run(capsys, "check")
+
+    lines = run(capsys, "history").splitlines()
+    assert lines[0].split() == ["SCAN", "TIME", "NETWORK", "DEVICES", "PORTS", "ALERTS"]
+    assert lines[1].startswith("#2")
+    assert lines[1].split()[-3:] == ["2", str(len(DEFAULT_CHECK_PORTS)), "1"]
+    assert lines[2].startswith("#1")
+    assert lines[2].split()[-2:] == ["-", "0"]  # discovery-only: no ports checked
+
+
+def test_export_to_terminal_and_file(network, netguard_home, capsys):
+    run(capsys, "check")
+
+    scans = json.loads(run(capsys, "export", "scans"))
+    assert scans[0]["devices"][0]["ip"] == ROUTER.ip
+
+    target = netguard_home / "devices.csv"
+    assert "Exported devices as CSV" in run(
+        capsys, "export", "devices", "-f", "csv", "-o", str(target)
+    )
+    assert target.read_text().startswith("mac,ip,hostname,vendor,first_seen,last_seen")

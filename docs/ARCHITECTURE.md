@@ -20,7 +20,9 @@ flowchart LR
     Ports --> Storage
     Storage --> Detector["Change Detector"]
     Detector --> Risk["Risk Rules"]
-    Detector --> Alerts["Alerts / Notifications"]
+    Detector --> Alerts["Alerts"]
+    Alerts --> Notify["Notifications: desktop / webhook / email"]
+    Storage --> Export["Export: JSON / CSV"]
     API --> Dashboard["React Dashboard (planned)"]
 ```
 
@@ -35,7 +37,9 @@ flowchart LR
 | `storage` | Persist devices and scans in SQLite (baselines in Phase 3) | Done |
 | `detector` | Compare a scan against the baseline and emit alerts with severities (pure functions, no I/O) | Done |
 | `risk` | Table of risky ports with a severity and a plain-language reason | Done |
-| `cli` | `info`, `scan`, `discover`, `devices`, `check`, `baseline`, `alerts`, `update-vendors` (argparse) | Done |
+| `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
+| `export` | History as JSON or CSV | Done |
+| `cli` | `info`, `scan`, `discover`, `devices`, `check`, `watch`, `baseline`, `alerts`, `history`, `export`, `update-vendors` (argparse) | Done |
 | `api` + dashboard | FastAPI backend and React frontend | Planned |
 
 ### Design rule: scanning returns data, it does not print
@@ -117,6 +121,14 @@ A port only counts as opened or closed if it was checked both in the baseline an
 
 Devices are identified by **MAC address** rather than IP, because IPs change with DHCP. Devices whose MAC can't be read are still recorded in the scan, but not tracked as devices.
 
+If the network being checked is not the one the baseline was saved from (a laptop on another Wi-Fi), the baseline is skipped and only risky services are reported.
+
+## Continuous monitoring
+
+`netguard watch` calls the same `run_check` as `check` in a loop with `time.sleep(interval)` between runs. Errors in one run (for example, Wi-Fi briefly down) are printed and the loop carries on; Ctrl+C stops it cleanly.
+
+Notifications go through `notify.notify(notifiers, alerts, …)`. Each notifier has a `send(notification)` method and raises `NotifyError` on failure, so one broken channel never stops the others. Between runs, `watch` remembers the alerts of the previous check by `(kind, mac or ip, port)` and only sends ones that are new, so a persistent alert notifies once, and again only if it goes away and comes back.
+
 ## Key decisions
 
 | Decision | Choice | Reason |
@@ -127,6 +139,9 @@ Devices are identified by **MAC address** rather than IP, because IPs change wit
 | Vendor lookup | IEEE OUI CSV, downloaded on demand | Complete and authoritative; keeps the package small and dependency-free |
 | Baseline | Its own tables, saved from a chosen scan | The user decides what "normal" is; `--merge` adds devices without dropping ones that happen to be off |
 | Detector | Pure function over plain dataclasses | Every rule is unit-testable without a database or network |
+| Scheduling | Built-in `watch` loop, plus exit codes for cron | Works the same on every OS with nothing to install; cron/launchd users still get a clean hook |
+| Notifications | Standard library only (`subprocess`, `urllib`, `smtplib`) | No dependencies; a webhook covers Slack, Discord, ntfy, and custom tools |
+| Secrets | SMTP password from environment variables | Never typed on the command line, so never in shell history or `ps` output |
 | Storage | SQLite | Zero setup, single file, sufficient for one network |
 | Concurrency | Thread pool | Network I/O–bound workload; simple and effective |
 | CLI parsing | `argparse` | Standard library, no extra dependency; subcommands built in |
@@ -138,3 +153,5 @@ Larger decisions can be recorded as ADRs in `docs/adr/` as the project grows.
 ## Security & ethics
 
 NetGuard is intended **only for networks you own or are authorized to test**. Scanning networks without permission may be illegal. The tool performs non-intrusive TCP connect scans and does not attempt exploitation.
+
+Data from the network (such as hostnames) is treated as untrusted: desktop notifications pass it to `osascript` as arguments rather than inside the script, and CSV exports prefix cells that start with `=`, `+`, `-`, or `@` so spreadsheets don't run them as formulas.

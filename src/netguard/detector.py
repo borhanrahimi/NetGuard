@@ -145,3 +145,13 @@ def port_opened_alert(host: Host, port: int) -> Alert:
             port,
         )
     return Alert(Severity.WARNING, AlertKind.PORT_OPENED, message, host.ip, host.mac, port)
+
+
+def summarize(alerts: list[Alert]) -> str:
+    """Count alerts by severity, e.g. "3 alerts: 1 critical, 1 warning, 1 info"."""
+    counts = {severity: 0 for severity in Severity}
+    for alert in alerts:
+        counts[alert.severity] += 1
+    parts = [f"{counts[s]} {s.value}" for s in reversed(Severity) if counts[s]]
+    noun = "alert" if len(alerts) == 1 else "alerts"
+    return f"{len(alerts)} {noun}: {', '.join(parts)}" if alerts else "no alerts"

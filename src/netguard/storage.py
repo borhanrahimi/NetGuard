@@ -113,6 +113,7 @@ class ScanRecord:
     finished_at: datetime
     device_count: int
     checked_ports: list[int] | None  # None for discovery-only scans
+    alert_count: int = 0
 
 
 @dataclass
@@ -234,7 +235,8 @@ def list_devices(conn: sqlite3.Connection) -> list[StoredDevice]:
 
 
 SCAN_QUERY = """
-    SELECT scans.*, COUNT(scan_devices.ip) AS device_count
+    SELECT scans.*, COUNT(scan_devices.ip) AS device_count,
+        (SELECT COUNT(*) FROM alerts WHERE alerts.scan_id = scans.id) AS alert_count
     FROM scans LEFT JOIN scan_devices ON scan_devices.scan_id = scans.id
     WHERE {where}
     GROUP BY scans.id
@@ -244,7 +246,7 @@ SCAN_QUERY = """
 
 
 def list_scans(conn: sqlite3.Connection, limit: int = 10) -> list[ScanRecord]:
-    """The most recent scans, newest first."""
+    """The most recent scans, newest first. limit=-1 returns all of them."""
     return fetch_scans(conn, "1 = 1", (), limit)
 
 
@@ -264,6 +266,7 @@ def fetch_scans(
             started_at=datetime.fromisoformat(row["started_at"]),
             finished_at=datetime.fromisoformat(row["finished_at"]),
             device_count=row["device_count"],
+            alert_count=row["alert_count"],
             checked_ports=None
             if row["checked_ports"] is None
             else split_ports(row["checked_ports"]),
@@ -378,6 +381,17 @@ def load_baseline(conn: sqlite3.Connection) -> dict[str, Host] | None:
     return baseline
 
 
+def baseline_networks(conn: sqlite3.Connection) -> set[str]:
+    """The networks the baseline's devices were saved from, e.g. {"192.168.1.0/24"}."""
+    rows = conn.execute(
+        """
+        SELECT DISTINCT scans.network FROM baseline_devices
+        JOIN scans ON scans.id = baseline_devices.scan_id
+        """
+    ).fetchall()
+    return {row["network"] for row in rows}
+
+
 def baseline_saved_at(conn: sqlite3.Connection) -> datetime | None:
     """When the baseline was last changed."""
     value = conn.execute("SELECT MAX(added_at) FROM baseline_devices").fetchone()[0]
@@ -415,7 +429,7 @@ def save_alerts(
 def list_alerts(
     conn: sqlite3.Connection, limit: int = 20, min_severity: Severity = Severity.INFO
 ) -> list[StoredAlert]:
-    """The most recent alerts at or above a severity, newest first."""
+    """The most recent alerts at or above a severity, newest first (limit=-1: all)."""
     allowed = [s.value for s in Severity if s.rank >= min_severity.rank]
     placeholders = ",".join("?" * len(allowed))
     rows = conn.execute(

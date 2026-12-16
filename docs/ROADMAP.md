@@ -44,11 +44,12 @@ Goal: the core security feature. Alert when the network deviates from normal.
 - [x] `netguard check`: discover + port scan + compare in one command
 - [x] Upgrade existing databases in place (schema migrations)
 
-## Phase 4 — Continuous monitoring ⏳
+## Phase 4 — Continuous monitoring ✅
 
-- [ ] Scheduled scans (configurable interval)
-- [ ] Notifications (desktop, email, or webhook)
-- [ ] Scan history and export (JSON / CSV)
+- [x] Scheduled scans (`netguard watch --interval 15m`; `check --fail-on` exit codes for cron)
+- [x] Notifications (desktop, email, or webhook), each alert sent once instead of every check
+- [x] Scan history and export (`netguard history`, `netguard export … --format json|csv`)
+- [x] Skip baseline comparison when checking a different network than the baseline's
 
 ## Phase 5 — Dashboard ⏳
 

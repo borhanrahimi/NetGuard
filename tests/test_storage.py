@@ -229,3 +229,17 @@ def test_upgrades_a_version_1_database(tmp_path):
     assert get_scan(conn, 1).checked_ports is None
     assert save_check(conn) == 2
     conn.close()
+
+
+def test_baseline_networks(conn):
+    assert storage.baseline_networks(conn) == set()
+    scan_id = save_check(conn)
+    save_baseline(conn, load_scan_hosts(conn, scan_id), T2, scan_id=scan_id)
+    assert storage.baseline_networks(conn) == {"192.168.1.0/24"}
+
+
+def test_scan_alert_count(conn):
+    scan_id = save_check(conn)
+    save_alerts(conn, scan_id, [Alert(Severity.INFO, AlertKind.PORT_CLOSED, "x", "1.1.1.1")], T1)
+    assert get_scan(conn, scan_id).alert_count == 1
+    assert list_scans(conn, limit=-1)[0].alert_count == 1

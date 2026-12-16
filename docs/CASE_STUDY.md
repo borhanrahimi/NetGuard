@@ -55,17 +55,25 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Severity is about urgency.** A risky service that *just appeared* is critical, because something changed. An already-known one keeps its rule's severity so it is not forgotten, and routine changes (a phone leaving) are only info.
 - **It found something real.** The first check of my own network flagged MySQL listening on port 3306 on my laptop, reachable from every device on the Wi-Fi.
 
+### Phase 4: Continuous monitoring
+
+- **Alert fatigue.** Re-sending every alert on every check would make people mute the tool within a day. `watch` keys each alert by what it is about (kind, device, port) and only notifies about ones that are new since the previous check. In a real run, the second check found the same 10 alerts and sent nothing.
+- **Network data is untrusted input.** Hostnames come from DNS answers on the network, so anyone on the Wi-Fi can choose theirs. Two places would have been injectable: building an AppleScript string for the macOS notification, and writing CSV cells that Excel treats as formulas. The fix was to pass text as `osascript` arguments and neutralize cells starting with `=`, `+`, `-`, `@`.
+- **Laptops move.** Checking a coffee-shop network against the home baseline would report every home device as gone and every stranger as new. The baseline remembers its network, and a check on a different one only looks for risky services.
+- **Failing safely in a loop.** A long-running watcher must survive a dropped Wi-Fi connection or a failed webhook. Errors are reported and the next check still runs; bad settings (like email without an SMTP host) fail before the first scan.
+- **Sleeping devices.** A real 9-hour gap showed that phones asleep during the baseline check later appear as "new". The `--merge` option and the docs now point users to it.
+
 ### Topics for later phases
 
 - Telling a genuinely new device apart from a known one that rotated its MAC
-- Exit codes and notifications so scheduled checks can alert without anyone watching
 
 ## Results
 
 - **Scan speed (Phase 1):** 1,024 ports on localhost took 1.61s with one worker and 0.38s with 100 workers, about 4× faster. The gain is far larger on real networks, where filtered ports each wait for the full timeout: 1,000 filtered ports at 0.5s would take over 8 minutes one at a time and about 5 seconds with 100 workers.
 - **Device discovery (Phase 2):** a full /24 sweep of my home network found 18 devices in about 8.5s, with vendors for every device that uses a real MAC.
 - **Network check (Phase 3):** 18 devices × 27 ports checked and compared with the baseline in about 11s.
-- **Tests:** 129 unit tests with `pytest`, none of which touch the real network; lint and formatting with `ruff`.
+- **Monitoring (Phase 4):** a real `watch` run notified the desktop and a webhook once, then stayed quiet on the next check with the same alerts.
+- **Tests:** 188 unit tests with `pytest`, none of which touch the real network or send real notifications; lint and formatting with `ruff`.
 - *TBD:* screenshots, coverage numbers.
 
 ## What's next

@@ -19,10 +19,11 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Save a **baseline** of your normal network and get alerts when it changes: new devices, devices gone, ports opened or closed
 - Flag risky services (Telnet, FTP, SMB, RDP, VNC, exposed databases, ...) with info / warning / critical severities
 - Keep an alert history
+- Watch the network on a schedule and get notified on the desktop, by webhook (Slack, Discord, ...), or by email
+- Browse scan history and export scans, devices, and alerts as JSON or CSV
 
 ## Planned Features
 
-- Scheduled checks and notifications
 - Web dashboard (FastAPI + React)
 
 ## Getting Started
@@ -58,7 +59,33 @@ netguard baseline save --merge             # accept new devices, keep ones that 
 netguard alerts --severity warning         # alert history
 ```
 
-Typical first run: `netguard check`, look over the devices, then `netguard baseline save`. From then on, `netguard check` tells you what changed.
+Typical first run: `netguard check`, look over the devices, then `netguard baseline save`. From then on, `netguard check` tells you what changed. Phones and tablets that were asleep during the first check will show up later as "new"; once you recognize them, add them with `netguard baseline save --merge`.
+
+### Continuous monitoring
+
+```bash
+netguard watch --desktop                    # check every 15 minutes, pop up new alerts
+netguard watch -i 1h --webhook https://hooks.slack.com/services/...
+netguard history                            # past scans
+netguard export scans -f csv -o scans.csv   # history as CSV (or JSON, the default)
+netguard export alerts                      # alerts as JSON
+```
+
+`watch` prints a short report for every check, but only sends a notification for alerts that weren't there the check before, so an open MySQL port doesn't ping you every 15 minutes. `--notify-level` (default `warning`) sets the minimum severity to notify about.
+
+Email uses SMTP settings from environment variables, so the password never ends up in your shell history:
+
+```bash
+export NETGUARD_SMTP_HOST=smtp.gmail.com NETGUARD_SMTP_USER=me@gmail.com
+export NETGUARD_SMTP_PASSWORD=...   # for Gmail, an app password
+netguard watch --email me@gmail.com
+```
+
+To run checks from the OS scheduler instead of keeping `watch` open, use `check --fail-on`, which exits with code 1 when there is an alert at that level. For example, with cron:
+
+```
+*/30 * * * * /path/to/NetGuard/.venv/bin/netguard check --desktop --fail-on warning
+```
 
 Example output:
 
@@ -124,7 +151,7 @@ Saved as scan #5
 | `--db` | `~/.netguard/netguard.db` | Database file (also used by `netguard devices`) |
 | `--no-save` | off | Print the results without saving them |
 
-`netguard check` takes `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones).
+`netguard check` and `netguard watch` take `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones), plus the notification options `--desktop`, `--webhook URL`, `--email ADDRESS`, and `--notify-level`. `watch` adds `-i/--interval` (default `15m`) and `--count`.
 
 NetGuard keeps its database and vendor list in `~/.netguard/`; set `NETGUARD_HOME` to use another folder.
 
@@ -145,7 +172,9 @@ netguard/
 │   ├── cli.py              # command-line entry point
 │   ├── detector.py         # compare a scan with the baseline, produce alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
+│   ├── export.py           # JSON / CSV export of history
 │   ├── host_info.py        # hostname and local IP detection
+│   ├── notify.py           # desktop, webhook, and email notifications
 │   ├── paths.py            # where NetGuard stores its files
 │   ├── port_scanner.py     # TCP port scanning
 │   ├── risk.py             # risky services and severity levels
