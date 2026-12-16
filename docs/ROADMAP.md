@@ -51,10 +51,12 @@ Goal: the core security feature. Alert when the network deviates from normal.
 - [x] Scan history and export (`netguard history`, `netguard export … --format json|csv`)
 - [x] Skip baseline comparison when checking a different network than the baseline's
 
-## Phase 5 — Dashboard ⏳
+## Phase 5 — Dashboard ✅
 
-- [ ] REST API with FastAPI
-- [ ] React dashboard: device list, alert timeline, scan history
+- [x] REST API with FastAPI (read-only, typed responses, OpenAPI docs at `/docs`)
+- [x] React dashboard: device list, alert timeline, scan history
+- [x] `netguard serve`, listening on localhost only by default
+- [x] Dashboard tests with Vitest and Testing Library
 
 ## Phase 6 — Production polish ⏳
 

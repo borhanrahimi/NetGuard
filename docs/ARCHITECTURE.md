@@ -13,7 +13,6 @@ This document describes how NetGuard is designed and why. Components marked *(pl
 ```mermaid
 flowchart LR
     CLI[CLI] --> Scanner
-    API["REST API (planned)"] --> Scanner
     Scanner --> Discovery["Device Discovery"]
     Scanner --> Ports["Port Scanner"]
     Discovery --> Storage[(SQLite)]
@@ -23,7 +22,8 @@ flowchart LR
     Detector --> Alerts["Alerts"]
     Alerts --> Notify["Notifications: desktop / webhook / email"]
     Storage --> Export["Export: JSON / CSV"]
-    API --> Dashboard["React Dashboard (planned)"]
+    Storage --> API["REST API (FastAPI, read-only)"]
+    API --> Dashboard["React Dashboard"]
 ```
 
 ## Components
@@ -40,7 +40,8 @@ flowchart LR
 | `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
 | `export` | History as JSON or CSV | Done |
 | `cli` | `info`, `scan`, `discover`, `devices`, `check`, `watch`, `baseline`, `alerts`, `history`, `export`, `update-vendors` (argparse) | Done |
-| `api` + dashboard | FastAPI backend and React frontend | Planned |
+| `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
+| `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 
 ### Design rule: scanning returns data, it does not print
 
@@ -129,6 +130,24 @@ If the network being checked is not the one the baseline was saved from (a lapto
 
 Notifications go through `notify.notify(notifiers, alerts, …)`. Each notifier has a `send(notification)` method and raises `NotifyError` on failure, so one broken channel never stops the others. Between runs, `watch` remembers the alerts of the previous check by `(kind, mac or ip, port)` and only sends ones that are new, so a persistent alert notifies once, and again only if it goes away and comes back.
 
+## Web API and dashboard
+
+`netguard serve` runs `api.create_app(db_path)` with uvicorn. The API **only reads** the database; scanning stays in `check` and `watch`, which write to the same SQLite file. The dashboard polls every 30 seconds, so a running `watch` shows up on its own.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/summary` | Latest scan, device and baseline counts, open ports, alert counts of the latest check |
+| `GET /api/devices` | Every device ever seen, with online / in-baseline flags and open ports from its latest port check |
+| `GET /api/alerts?limit=&severity=` | Recent alerts, newest scan first |
+| `GET /api/scans?limit=` | Scan history |
+| `GET /api/scans/{id}` | One scan with its devices, open ports, and alerts |
+| `GET /api/baseline` | The known-good devices and their ports |
+| `GET /api/health` | Liveness check |
+
+Each port in a response carries its service name and risk level, so the dashboard can highlight risky ports without repeating the risk rules. Each request opens its own SQLite connection; FastAPI may open it in one worker thread and use it in another, so the API connects with `check_same_thread=False` (safe because a connection is never shared between requests).
+
+The React app (`frontend/`) has no router or state library: one `App` component loads the four endpoints in parallel and passes the data to `SummaryCards`, `DevicesTable`, `AlertsTimeline`, and `ScansTable`. `npm run build` writes static files into the Python package, and FastAPI serves them at `/`. During development, `npm run dev` proxies `/api` to a running `netguard serve`.
+
 ## Key decisions
 
 | Decision | Choice | Reason |
@@ -146,7 +165,10 @@ Notifications go through `notify.notify(notifiers, alerts, …)`. Each notifier 
 | Concurrency | Thread pool | Network I/O–bound workload; simple and effective |
 | CLI parsing | `argparse` | Standard library, no extra dependency; subcommands built in |
 | Service names | Built-in table, then the OS services database | Same answer on every OS for common ports, still covers the rest |
-| API | FastAPI | Typed, auto-generated docs, async-ready |
+| API | FastAPI, read-only | Typed Pydantic responses generate the OpenAPI docs; read-only means no login, CSRF, or write races to worry about yet |
+| Web extras | `pip install ".[web]"` | The CLI keeps zero dependencies; only the dashboard needs FastAPI and uvicorn |
+| Dashboard | React + TypeScript + Vite, served by FastAPI | One process and one port; types mirror the API models |
+| Binding | `127.0.0.1` by default | The dashboard has no login and shows a map of the network; `--host 0.0.0.0` prints a warning |
 
 Larger decisions can be recorded as ADRs in `docs/adr/` as the project grows.
 

@@ -11,10 +11,16 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+# The web dashboard (`netguard serve`); the command-line tool works without it.
+web = ["fastapi>=0.110", "uvicorn>=0.29"]
+dev = ["pytest", "ruff", "httpx2", "netguard[web]"]
 
 [project.scripts]
 netguard = "netguard.cli:main"
+
+[tool.setuptools.package-data]
+# The built React dashboard (see frontend/), shipped inside the package.
+netguard = ["web/dist/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

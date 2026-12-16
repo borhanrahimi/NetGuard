@@ -21,10 +21,7 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Keep an alert history
 - Watch the network on a schedule and get notified on the desktop, by webhook (Slack, Discord, ...), or by email
 - Browse scan history and export scans, devices, and alerts as JSON or CSV
-
-## Planned Features
-
-- Web dashboard (FastAPI + React)
+- Web dashboard (React) and REST API (FastAPI): devices, alert timeline, scan history
 
 ## Getting Started
 
@@ -36,6 +33,15 @@ cd NetGuard
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
+```
+
+The web dashboard also needs Node.js 18+ to build once:
+
+```bash
+cd frontend
+npm install
+npm run build      # writes the dashboard into src/netguard/web/dist
+cd ..
 ```
 
 ## Usage
@@ -151,6 +157,16 @@ Saved as scan #5
 | `--db` | `~/.netguard/netguard.db` | Database file (also used by `netguard devices`) |
 | `--no-save` | off | Print the results without saving them |
 
+### Web dashboard
+
+```bash
+netguard serve                  # then open http://127.0.0.1:8000
+```
+
+The dashboard shows every device (online or not, new or in the baseline, with risky ports highlighted), an alert timeline you can filter by severity, and the scan history with each scan's devices. It refreshes itself every 30 seconds, so leave `netguard watch` running in another terminal and the page stays current. The REST API behind it is documented at <http://127.0.0.1:8000/docs>.
+
+`serve` only listens on this computer by default. `--host 0.0.0.0` makes it reachable from other devices, but there is no login, so anyone on the network could see your device list.
+
 `netguard check` and `netguard watch` take `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones), plus the notification options `--desktop`, `--webhook URL`, `--email ADDRESS`, and `--notify-level`. `watch` adds `-i/--interval` (default `15m`) and `--count`.
 
 NetGuard keeps its database and vendor list in `~/.netguard/`; set `NETGUARD_HOME` to use another folder.
@@ -158,9 +174,13 @@ NetGuard keeps its database and vendor list in `~/.netguard/`; set `NETGUARD_HOM
 ## Development
 
 ```bash
-pytest          # run the tests
+pytest          # run the Python tests
 ruff check .    # lint
 ruff format .   # format
+
+cd frontend
+npm test        # dashboard tests (Vitest)
+npm run dev     # dashboard with hot reload at http://localhost:5173 (needs `netguard serve` running)
 ```
 
 ## Project Structure
@@ -169,6 +189,7 @@ ruff format .   # format
 netguard/
 ├── pyproject.toml          # package metadata and dependencies
 ├── src/netguard/
+│   ├── api.py              # read-only REST API (FastAPI) + serves the dashboard
 │   ├── cli.py              # command-line entry point
 │   ├── detector.py         # compare a scan with the baseline, produce alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
@@ -180,6 +201,7 @@ netguard/
 │   ├── risk.py             # risky services and severity levels
 │   ├── storage.py          # SQLite: devices, scans, baseline, alerts
 │   └── vendors.py          # MAC address → manufacturer lookup
+├── frontend/               # React + TypeScript dashboard (Vite)
 ├── tests/                  # unit tests
 └── docs/                   # roadmap, architecture, case study
 ```

@@ -63,6 +63,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Failing safely in a loop.** A long-running watcher must survive a dropped Wi-Fi connection or a failed webhook. Errors are reported and the next check still runs; bad settings (like email without an SMTP host) fail before the first scan.
 - **Sleeping devices.** A real 9-hour gap showed that phones asleep during the baseline check later appear as "new". The `--merge` option and the docs now point users to it.
 
+### Phase 5: Dashboard
+
+- **Tests passed, the real server crashed.** Every API test was green, but the first real `netguard serve` failed on every request: FastAPI opened the SQLite connection in one worker thread and ran the endpoint in another, which SQLite rejects by default. Running the actual server and firing 30 parallel requests caught it; the fix (`check_same_thread=False` for per-request connections) now has a regression test.
+- **Read-only on purpose.** An API that can change the baseline needs a login and CSRF protection, because any website can send requests to `localhost`. Keeping the first version read-only, and binding to `127.0.0.1` by default, kept the attack surface small.
+- **One source of truth for risk.** The API attaches each port's service and risk level, so the dashboard colors risky ports without its own copy of the rules.
+- **Looking at it, not just testing it.** Headless-Chrome screenshots of the real dashboard showed problems no test would: a vendor name printed twice, wrapping times, and alerts from one scan listed least severe first. Fixing the last one also improved the CLI's `alerts` order.
+
 ### Topics for later phases
 
 - Telling a genuinely new device apart from a known one that rotated its MAC
@@ -73,7 +80,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Device discovery (Phase 2):** a full /24 sweep of my home network found 18 devices in about 8.5s, with vendors for every device that uses a real MAC.
 - **Network check (Phase 3):** 18 devices × 27 ports checked and compared with the baseline in about 11s.
 - **Monitoring (Phase 4):** a real `watch` run notified the desktop and a webhook once, then stayed quiet on the next check with the same alerts.
-- **Tests:** 188 unit tests with `pytest`, none of which touch the real network or send real notifications; lint and formatting with `ruff`.
+- **Dashboard (Phase 5):** device list, alert timeline, and scan history for 22 real devices, refreshing every 30 seconds.
+- **Tests:** 206 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library; lint and formatting with `ruff`.
 - *TBD:* screenshots, coverage numbers.
 
 ## What's next
