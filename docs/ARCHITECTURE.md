@@ -43,6 +43,11 @@ flowchart LR
 | `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
 | `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 
+## Build and delivery
+
+- **CI** (`.github/workflows/ci.yml`): ruff lint and format checks plus `pytest --cov` on Python 3.10 – 3.13; oxlint, Prettier, Vitest with coverage, and a production build for the dashboard; a Docker build that starts the container and checks `/api/health`, `/api/summary`, and the dashboard page.
+- **Docker** (`Dockerfile`): stage one builds the dashboard with Node; stage two installs the Python package with the built files inside, runs as a non-root user, and keeps data in `/data` (`NETGUARD_HOME`). Scanning needs `--network host` on Linux.
+
 ### Design rule: scanning returns data, it does not print
 
 Every scanner returns structured results (dataclasses). Only the presentation layer (CLI, API) formats output. This keeps the core logic testable and lets the same results feed the terminal, the database, and the dashboard.

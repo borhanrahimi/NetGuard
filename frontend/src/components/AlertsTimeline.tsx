@@ -30,7 +30,11 @@ export function AlertsTimeline({ alerts }: { alerts: Alert[] }) {
       <div className="toolbar">
         <div className="segmented" role="group" aria-label="Filter alerts">
           {LEVELS.map((l) => (
-            <button key={l.value} aria-pressed={level === l.value} onClick={() => setLevel(l.value)}>
+            <button
+              key={l.value}
+              aria-pressed={level === l.value}
+              onClick={() => setLevel(l.value)}
+            >
               {l.label}
             </button>
           ))}

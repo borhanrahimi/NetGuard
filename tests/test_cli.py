@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 import time
 import urllib.error
 from ipaddress import ip_network
@@ -497,3 +498,34 @@ def test_export_to_terminal_and_file(network, netguard_home, capsys):
         capsys, "export", "devices", "-f", "csv", "-o", str(target)
     )
     assert target.read_text().startswith("mac,ip,hostname,vendor,first_seen,last_seen")
+
+
+@pytest.fixture
+def fake_uvicorn(monkeypatch, netguard_home):
+    """Record how the dashboard server would be started, without starting it."""
+    import uvicorn
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    return calls
+
+
+def test_serve_listens_on_localhost_by_default(fake_uvicorn, capsys):
+    assert cli.main(["serve"]) == 0
+    assert fake_uvicorn == [{"host": "127.0.0.1", "port": 8000, "log_level": "warning"}]
+    out, err = capsys.readouterr()
+    assert "http://127.0.0.1:8000" in out
+    assert err == ""
+
+
+def test_serve_warns_when_reachable_from_the_network(fake_uvicorn, capsys):
+    assert cli.main(["serve", "--host", "0.0.0.0", "--port", "9000"]) == 0
+    assert fake_uvicorn[0]["host"] == "0.0.0.0"
+    assert fake_uvicorn[0]["port"] == 9000
+    assert "no login" in capsys.readouterr().err
+
+
+def test_serve_without_web_extras(monkeypatch, netguard_home, capsys):
+    monkeypatch.setitem(sys.modules, "uvicorn", None)  # makes `import uvicorn` fail
+    assert cli.main(["serve"]) == 2
+    assert 'pip install -e ".[web]"' in capsys.readouterr().err

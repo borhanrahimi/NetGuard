@@ -58,15 +58,15 @@ Goal: the core security feature. Alert when the network deviates from normal.
 - [x] `netguard serve`, listening on localhost only by default
 - [x] Dashboard tests with Vitest and Testing Library
 
-## Phase 6 — Production polish ⏳
+## Phase 6 — Production polish ✅
 
-- [ ] CI with GitHub Actions (tests + lint on every push)
-- [ ] Test on every supported Python version (3.10 – 3.13)
-- [ ] Lint and format the dashboard code (ESLint / Prettier) in CI
-- [ ] Test coverage report
-- [ ] Docker image
-- [ ] Demo screenshots / GIF in the README
-- [ ] Finalize the [case study](CASE_STUDY.md)
+- [x] CI with GitHub Actions (tests + lint on every push and pull request)
+- [x] Test on every supported Python version (3.10 – 3.13)
+- [x] Lint and format the dashboard code in CI (oxlint / Prettier)
+- [x] Test coverage reports (`pytest --cov` with a 90% floor, `npm run coverage`)
+- [x] Docker image (two-stage build, non-root user, smoke-tested in CI)
+- [x] Demo screenshots in the README, made from a made-up network (`scripts/demo_data.py`)
+- [x] Finalize the [case study](CASE_STUDY.md)
 
 ## Phase 7 — Smarter alerts ⏳
 

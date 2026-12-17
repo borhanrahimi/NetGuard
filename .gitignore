@@ -8,3 +8,8 @@ __pycache__/
 node_modules/
 # Built dashboard: produced by `npm run build` in frontend/
 src/netguard/web/dist/
+.coverage
+coverage.xml
+htmlcov/
+frontend/coverage/
+demo.db

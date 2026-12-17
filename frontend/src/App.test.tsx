@@ -91,7 +91,15 @@ const alerts: Alert[] = [
 
 const detail: ScanDetail = {
   ...scan,
-  hosts: [{ ip: "192.168.1.1", mac: devices[0].mac, hostname: "router.lan", vendor: null, open_ports: devices[0].open_ports! }],
+  hosts: [
+    {
+      ip: "192.168.1.1",
+      mac: devices[0].mac,
+      hostname: "router.lan",
+      vendor: null,
+      open_ports: devices[0].open_ports!,
+    },
+  ],
   alerts,
 };
 
@@ -209,7 +217,10 @@ describe("App", () => {
   });
 
   it("shows an error when the API can't be reached", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 500 })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 500 })),
+    );
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Is netguard serve running?");
   });

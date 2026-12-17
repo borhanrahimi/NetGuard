@@ -1,7 +1,5 @@
 # Case Study: NetGuard
 
-> This case study is written alongside development. Sections marked *TBD* are filled in as each phase is completed.
-
 ## The problem
 
 Home and small-office networks keep growing: laptops, phones, smart TVs, cameras, IoT devices. Most owners cannot answer basic questions:
@@ -70,6 +68,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **One source of truth for risk.** The API attaches each port's service and risk level, so the dashboard colors risky ports without its own copy of the rules.
 - **Looking at it, not just testing it.** Headless-Chrome screenshots of the real dashboard showed problems no test would: a vendor name printed twice, wrapping times, and alerts from one scan listed least severe first. Fixing the last one also improved the CLI's `alerts` order.
 
+### Phase 6: Production polish
+
+- **The newest tool wasn't supported yet.** The plan was ESLint for the dashboard, but the dashboard uses TypeScript 7, the Go rewrite of the compiler, which no longer has the JavaScript API that typescript-eslint is built on. Rather than pin an older TypeScript only for the linter, I switched to oxlint, which parses TypeScript itself. Its first run found two real problems: a tab bar that was a `<nav>` overridden with `role="tablist"`, and an effect pattern worth a comment explaining why it is safe.
+- **Coverage shows what was never run.** Python coverage started at 95%, and the lowest file was `netguard serve` at 46%: none of its code ran in any test. Three tests now cover the default localhost binding, the warning when it listens on the network, and the message when the web extras are missing. CI fails if total coverage drops under 90%.
+- **Screenshots of a public repo must not show a real network.** Screenshots of my own dashboard would publish my devices' MAC addresses and hostnames. `scripts/demo_data.py` builds a made-up network instead, and saves its history through the real detector and storage code, so the screenshots show exactly what NetGuard produces. It also lets anyone try the dashboard before scanning.
+- **A container is not on your LAN.** Docker gives containers their own private network, where a ping sweep finds nothing. On Linux `--network host` fixes that; on macOS and Windows, Docker runs in a VM that can't see the LAN at all. The README says so plainly instead of shipping an image that silently finds zero devices. The image is built in two stages so Node never reaches the final image, and it runs as a normal user.
+- **Testing what CI will run.** Docker isn't installed on my laptop, so before pushing I installed the package the way the image does (non-editable, into a fresh environment) and ran the same smoke test CI runs. The real image build runs in CI on every push.
+
 ### Topics for later phases
 
 - Telling a genuinely new device apart from a known one that rotated its MAC
@@ -81,8 +87,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Network check (Phase 3):** 18 devices × 27 ports checked and compared with the baseline in about 11s.
 - **Monitoring (Phase 4):** a real `watch` run notified the desktop and a webhook once, then stayed quiet on the next check with the same alerts.
 - **Dashboard (Phase 5):** device list, alert timeline, and scan history for 22 real devices, refreshing every 30 seconds.
-- **Tests:** 206 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library; lint and formatting with `ruff`.
-- *TBD:* screenshots, coverage numbers.
+- **Tests:** 209 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library.
+- **Coverage (Phase 6):** 96% of Python statements and branches; 97% of dashboard lines.
+- **Quality gates (Phase 6):** every push runs lint, format checks, and tests on Python 3.10 – 3.13, lints (oxlint), formats (Prettier), tests and builds the dashboard, and builds the Docker image and calls its API.
+
+![NetGuard dashboard: device list](images/dashboard-devices.png)
 
 ## What's next
 

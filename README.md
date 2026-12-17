@@ -1,10 +1,16 @@
 # NetGuard
 
+[![CI](https://github.com/borhanrahimi/NetGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/borhanrahimi/NetGuard/actions/workflows/ci.yml)
+[![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 A lightweight network monitoring and security tool for home and small-office networks, built with Python.
 
 NetGuard's goal is to answer three questions: **What is on my network? What changed? Is anything exposed that shouldn't be?**
 
-> **Status:** early development. See the [roadmap](docs/ROADMAP.md).
+![NetGuard dashboard: summary cards and the device list, with risky ports highlighted](docs/images/dashboard-devices.png)
+
+> **Status:** alpha. Usable day to day; see the [roadmap](docs/ROADMAP.md) for what's next.
 
 ## Current Features
 
@@ -22,10 +28,10 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Watch the network on a schedule and get notified on the desktop, by webhook (Slack, Discord, ...), or by email
 - Browse scan history and export scans, devices, and alerts as JSON or CSV
 - Web dashboard (React) and REST API (FastAPI): devices, alert timeline, scan history
+- Docker image with the CLI and the dashboard
 
 ## Planned Features
 
-- CI, Docker image, and demo screenshots
 - ARP spoofing (man-in-the-middle) detection and an "accepted risks" list
 - Better device names (mDNS / Bonjour), custom device names, and baselines for several networks
 - Dashboard login, a "Trust this device" button, charts over time, and a phone-friendly layout
@@ -177,29 +183,62 @@ netguard serve                  # then open http://127.0.0.1:8000
 
 The dashboard shows every device (online or not, new or in the baseline, with risky ports highlighted), an alert timeline you can filter by severity, and the scan history with each scan's devices. It refreshes itself every 30 seconds, so leave `netguard watch` running in another terminal and the page stays current. The REST API behind it is documented at <http://127.0.0.1:8000/docs>.
 
+![The alert timeline, newest first and most severe first within each check](docs/images/dashboard-alerts.png)
+
+No scans yet? `python scripts/demo_data.py` writes `demo.db`, a made-up home network with a day of history; open it with `netguard serve --db demo.db`. The screenshots above come from it.
+
 `serve` only listens on this computer by default. `--host 0.0.0.0` makes it reachable from other devices, but there is no login, so anyone on the network could see your device list.
 
 `netguard check` and `netguard watch` take `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones), plus the notification options `--desktop`, `--webhook URL`, `--email ADDRESS`, and `--notify-level`. `watch` adds `-i/--interval` (default `15m`) and `--count`.
 
 NetGuard keeps its database and vendor list in `~/.netguard/`; set `NETGUARD_HOME` to use another folder.
 
+### Docker
+
+The image contains the CLI and the built dashboard, so it needs neither Python nor Node on the host:
+
+```bash
+docker build -t netguard .
+docker run -d --name netguard -p 127.0.0.1:8000:8000 -v netguard-data:/data netguard
+```
+
+The dashboard is then at <http://127.0.0.1:8000>. The database lives in the `netguard-data` volume, and the container runs as a normal user, not root.
+
+Scanning needs the container to be on your LAN, not on Docker's private network. On Linux, use the host's network:
+
+```bash
+docker run --rm --network host -v netguard-data:/data netguard update-vendors
+docker run --rm --network host -v netguard-data:/data netguard check
+docker run --rm --network host -v netguard-data:/data netguard baseline save
+```
+
+On macOS and Windows, Docker runs inside a virtual machine that can't see the LAN's devices, so run the scans with the Python package there and use Docker for the dashboard only (or skip Docker).
+
 ## Development
 
 ```bash
-pytest          # run the Python tests
-ruff check .    # lint
-ruff format .   # format
+pytest                # run the Python tests
+pytest --cov          # ... with a coverage report (fails under 90%)
+ruff check .          # lint
+ruff format .         # format
 
 cd frontend
-npm test        # dashboard tests (Vitest)
-npm run dev     # dashboard with hot reload at http://localhost:5173 (needs `netguard serve` running)
+npm test              # dashboard tests (Vitest)
+npm run coverage      # ... with a coverage report
+npm run lint          # lint (oxlint)
+npm run format        # format (Prettier)
+npm run dev           # dashboard with hot reload at http://localhost:5173 (needs `netguard serve` running)
 ```
+
+GitHub Actions runs all of these on every push and pull request: the Python suite on 3.10, 3.11, 3.12, and 3.13, the dashboard checks and build, and a Docker build that starts the container and calls its API.
 
 ## Project Structure
 
 ```
 netguard/
 ├── pyproject.toml          # package metadata and dependencies
+├── Dockerfile              # two-stage image: build the dashboard, then the Python package
+├── .github/workflows/      # CI: tests, lint, coverage, Docker build
 ├── src/netguard/
 │   ├── api.py              # read-only REST API (FastAPI) + serves the dashboard
 │   ├── cli/                # the `netguard` command, one module per command group
@@ -214,8 +253,9 @@ netguard/
 │   ├── storage.py          # SQLite: devices, scans, baseline, alerts
 │   └── vendors.py          # MAC address → manufacturer lookup
 ├── frontend/               # React + TypeScript dashboard (Vite)
+├── scripts/demo_data.py    # made-up network for screenshots and trying the dashboard
 ├── tests/                  # unit tests
-└── docs/                   # roadmap, architecture, case study
+└── docs/                   # roadmap, architecture, case study, screenshots
 ```
 
 ## Documentation

@@ -2,6 +2,19 @@
 
 All notable changes to NetGuard. Versions follow the [roadmap](docs/ROADMAP.md) phases.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+- GitHub Actions CI: lint, format check, and tests on Python 3.10 – 3.13; dashboard lint, format check, tests, and build; Docker build with a smoke test.
+- Test coverage reports for Python (`pytest --cov`, fails under 90%) and the dashboard (`npm run coverage`).
+- Dashboard linting with oxlint and formatting with Prettier.
+- Docker image: the CLI and the dashboard, running as a non-root user with data in a volume.
+- `scripts/demo_data.py`: a made-up network for screenshots and trying the dashboard.
+- Dashboard screenshots in the README; tests for `netguard serve`.
+
+### Fixed
+- The dashboard's tab bar was a `<nav>` element with `role="tablist"`, which overrides the element's own meaning for screen readers; it is now a `<div>`.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

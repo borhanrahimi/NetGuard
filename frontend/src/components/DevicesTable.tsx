@@ -21,7 +21,13 @@ function matches(device: Device, filter: Filter, query: string): boolean {
   return text.includes(query.toLowerCase());
 }
 
-export function DevicesTable({ devices, hasBaseline }: { devices: Device[]; hasBaseline: boolean }) {
+export function DevicesTable({
+  devices,
+  hasBaseline,
+}: {
+  devices: Device[];
+  hasBaseline: boolean;
+}) {
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
 
@@ -29,9 +35,7 @@ export function DevicesTable({ devices, hasBaseline }: { devices: Device[]; hasB
     () =>
       devices
         .filter((d) => matches(d, filter, query))
-        .sort(
-          (a, b) => Number(b.online) - Number(a.online) || ipToNumber(a.ip) - ipToNumber(b.ip),
-        ),
+        .sort((a, b) => Number(b.online) - Number(a.online) || ipToNumber(a.ip) - ipToNumber(b.ip)),
     [devices, filter, query],
   );
 

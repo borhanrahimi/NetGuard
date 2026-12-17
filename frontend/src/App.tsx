@@ -52,6 +52,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // Fetching from the API is the external system this effect syncs with, and
+    // `load` only sets state after its requests finish, never synchronously.
+    // oxlint-disable-next-line react/set-state-in-effect
     void load();
     const timer = setInterval(() => void load(), REFRESH_MS);
     return () => clearInterval(timer);
@@ -101,7 +104,7 @@ export default function App() {
         <main>
           <SummaryCards summary={data.summary} />
 
-          <nav className="tabs" role="tablist">
+          <div className="tabs" role="tablist">
             {tabs.map((t) => (
               <button
                 key={t.id}
@@ -112,7 +115,7 @@ export default function App() {
                 {t.label} <span className="count">{t.count}</span>
               </button>
             ))}
-          </nav>
+          </div>
 
           {tab === "devices" && (
             <DevicesTable devices={data.devices} hasBaseline={data.summary.baseline_devices > 0} />

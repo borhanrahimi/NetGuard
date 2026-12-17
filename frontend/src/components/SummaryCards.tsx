@@ -6,11 +6,7 @@ const ORDER: Severity[] = ["critical", "warning", "info"];
 export function SummaryCards({ summary }: { summary: Summary }) {
   const alerts = summary.latest_alerts;
   const total = alerts.critical + alerts.warning + alerts.info;
-  const status: Severity | "ok" = alerts.critical
-    ? "critical"
-    : alerts.warning
-      ? "warning"
-      : "ok";
+  const status: Severity | "ok" = alerts.critical ? "critical" : alerts.warning ? "warning" : "ok";
 
   return (
     <section className="cards" aria-label="Summary">

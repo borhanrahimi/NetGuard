@@ -38,7 +38,7 @@ Changelog = "https://github.com/borhanrahimi/NetGuard/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 # The web dashboard (`netguard serve`); the command-line tool works without it.
 web = ["fastapi>=0.110", "uvicorn>=0.29"]
-dev = ["pytest", "ruff", "httpx2", "netguard[web]"]
+dev = ["pytest", "pytest-cov", "ruff", "httpx2", "netguard[web]"]
 
 [project.scripts]
 netguard = "netguard.cli:main"
@@ -53,6 +53,16 @@ netguard = ["web/dist/**/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.coverage.run]
+source = ["netguard"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 90  # CI fails if coverage drops below this
+exclude_also = ["if __name__ == .__main__.:"]
 
 [tool.ruff]
 line-length = 100

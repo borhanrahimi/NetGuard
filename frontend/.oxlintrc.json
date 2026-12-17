@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "react-hooks", "jsx-a11y", "vitest"],
+  "categories": { "correctness": "error", "suspicious": "warn" },
+  "env": { "browser": true },
+  "ignorePatterns": ["node_modules", "coverage"],
+  "rules": {
+    // React 17+ JSX does not need `React` in scope.
+    "react/react-in-jsx-scope": "off",
+    // The filter buttons are a `role="group"` toolbar, the WAI-ARIA pattern for
+    // segmented controls; a <fieldset> would need a visible <legend> instead.
+    "jsx-a11y/prefer-tag-over-role": "off"
+  }
+}
