@@ -157,37 +157,43 @@ def test_get_missing_scan(conn):
         load_scan_hosts(conn, 42)
 
 
-def test_no_baseline(conn):
-    assert load_baseline(conn) is None
-    assert storage.baseline_saved_at(conn) is None
+@pytest.fixture
+def home(conn) -> int:
+    """A saved network, to hang baselines on."""
+    return storage.create_network(conn, "Home", "192.168.1.0/24", ROUTER.mac, T1)
 
 
-def test_save_and_load_baseline(conn):
+def test_no_baseline(conn, home):
+    assert load_baseline(conn, home) is None
+    assert storage.baseline_saved_at(conn, home) is None
+
+
+def test_save_and_load_baseline(conn, home):
     scan_id = save_check(conn)
 
-    count = save_baseline(conn, load_scan_hosts(conn, scan_id), T2, scan_id=scan_id)
+    count = save_baseline(conn, home, load_scan_hosts(conn, scan_id), T2, scan_id=scan_id)
 
     assert count == 2  # the device without a MAC is skipped
-    baseline = load_baseline(conn)
+    baseline = load_baseline(conn, home)
     assert set(baseline) == {ROUTER.mac, PRINTER.mac}
     assert baseline[ROUTER.mac].open_ports == {80, 443}
     assert baseline[ROUTER.mac].checked_ports == {22, 80, 443}
-    assert storage.baseline_saved_at(conn) == T2
+    assert storage.baseline_saved_at(conn, home) == T2
 
 
-def test_save_baseline_replaces_by_default(conn):
-    save_baseline(conn, [Host(ROUTER.ip, ROUTER.mac, open_ports={80})], T1)
-    save_baseline(conn, [Host(PRINTER.ip, PRINTER.mac, open_ports={443})], T2)
+def test_save_baseline_replaces_by_default(conn, home):
+    save_baseline(conn, home, [Host(ROUTER.ip, ROUTER.mac, open_ports={80})], T1)
+    save_baseline(conn, home, [Host(PRINTER.ip, PRINTER.mac, open_ports={443})], T2)
 
-    assert set(load_baseline(conn)) == {PRINTER.mac}
+    assert set(load_baseline(conn, home)) == {PRINTER.mac}
 
 
-def test_save_baseline_merge_keeps_other_devices(conn):
-    save_baseline(conn, [Host(ROUTER.ip, ROUTER.mac, open_ports={80, 443})], T1)
-    save_baseline(conn, [Host(PRINTER.ip, PRINTER.mac)], T2, merge=True)
-    save_baseline(conn, [Host("192.168.1.2", ROUTER.mac, open_ports={22})], T2, merge=True)
+def test_save_baseline_merge_keeps_other_devices(conn, home):
+    save_baseline(conn, home, [Host(ROUTER.ip, ROUTER.mac, open_ports={80, 443})], T1)
+    save_baseline(conn, home, [Host(PRINTER.ip, PRINTER.mac)], T2, merge=True)
+    save_baseline(conn, home, [Host("192.168.1.2", ROUTER.mac, open_ports={22})], T2, merge=True)
 
-    baseline = load_baseline(conn)
+    baseline = load_baseline(conn, home)
     assert set(baseline) == {ROUTER.mac, PRINTER.mac}
     assert baseline[ROUTER.mac].ip == "192.168.1.2"
     assert baseline[ROUTER.mac].open_ports == {22}  # replaced, not added to
@@ -231,11 +237,19 @@ def test_upgrades_a_version_1_database(tmp_path):
     conn.close()
 
 
-def test_baseline_networks(conn):
-    assert storage.baseline_networks(conn) == set()
-    scan_id = save_check(conn)
-    save_baseline(conn, load_scan_hosts(conn, scan_id), T2, scan_id=scan_id)
-    assert storage.baseline_networks(conn) == {"192.168.1.0/24"}
+def test_each_network_has_its_own_baseline(conn, home):
+    office = storage.create_network(conn, "Office", "10.0.0.0/24", None, T2)
+    save_baseline(conn, home, [Host(ROUTER.ip, ROUTER.mac, open_ports={80})], T1)
+    save_baseline(conn, office, [Host("10.0.0.5", PRINTER.mac)], T2)
+    save_baseline(conn, office, [Host("10.0.0.6", "aa:bb:cc:00:00:06")], T2)  # replaces
+
+    assert set(load_baseline(conn, home)) == {ROUTER.mac}  # untouched by the office
+    assert set(load_baseline(conn, office)) == {"aa:bb:cc:00:00:06"}
+    assert storage.baseline_macs(conn) == {home: {ROUTER.mac}, office: {"aa:bb:cc:00:00:06"}}
+    assert [(n.name, n.baseline_devices) for n in storage.list_networks(conn)] == [
+        ("Home", 1),
+        ("Office", 1),
+    ]
 
 
 def test_scan_alert_count(conn):
@@ -315,3 +329,109 @@ def test_presence_history(conn):
         (T2, set()),  # a scan that found nothing still counts as a check
     ]
     assert len(storage.presence_history(conn, "192.168.1.0/24", since=T2)) == 2
+
+
+# --- Phase 8: device names, networks, rotated MACs -----------------------------------
+
+
+def test_upgrades_a_version_3_database_with_a_baseline(tmp_path):
+    path = tmp_path / "v3.db"
+    old = sqlite3.connect(path)
+    old.executescript("".join(storage.MIGRATIONS[:3]))
+    old.execute("PRAGMA user_version = 3")
+    old.execute(
+        "INSERT INTO scans (network, started_at, finished_at, checked_ports)"
+        " VALUES ('192.168.1.0/24', ?, ?, '80')",
+        (T1.isoformat(), T1.isoformat()),
+    )
+    old.execute(
+        "INSERT INTO baseline_devices VALUES (?, ?, 'router.lan', NULL, '80', ?, 1)",
+        (ROUTER.mac, ROUTER.ip, T1.isoformat()),
+    )
+    old.execute("INSERT INTO baseline_ports VALUES (?, 80)", (ROUTER.mac,))
+    old.commit()
+    old.close()
+
+    conn = connect(path)
+
+    [network] = storage.list_networks(conn)
+    assert (network.name, network.cidr, network.gateway_mac) == (
+        "192.168.1.0/24",
+        "192.168.1.0/24",
+        None,
+    )
+    assert load_baseline(conn, network.id)[ROUTER.mac].open_ports == {80}
+    assert get_scan(conn, 1).network_id == network.id
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_names_and_types_are_kept_between_scans(conn):
+    printer = Device(PRINTER.ip, PRINTER.mac, None, "HP Inc.", "HP LaserJet", "printer")
+    save_scan(conn, "192.168.1.0/24", [printer], T1, T1)
+    save_scan(conn, "192.168.1.0/24", [PRINTER], T2, T2)  # mDNS didn't answer this time
+
+    [stored] = list_devices(conn)
+    assert (stored.mdns_name, stored.device_type) == ("HP LaserJet", "printer")
+    assert stored.name == "HP LaserJet"
+
+    storage.set_alias(conn, PRINTER.mac, "Office printer")
+    assert list_devices(conn)[0].name == "Office printer"  # the user's name wins
+    storage.set_alias(conn, PRINTER.mac, None)
+    assert list_devices(conn)[0].name == "HP LaserJet"
+
+
+def test_find_device_by_ip_or_mac(conn):
+    save_scan(conn, "192.168.1.0/24", [PRINTER], T1, T1)
+    moved = Device(PRINTER.ip, "3c:22:fb:00:00:91")  # another device got the IP later
+    save_scan(conn, "192.168.1.0/24", [moved], T2, T2)
+
+    assert storage.find_device(conn, "B4-E2-5B-68-E1-7D").mac == PRINTER.mac
+    assert storage.find_device(conn, PRINTER.ip).mac == moved.mac  # the latest one
+    assert storage.find_device(conn, "192.168.1.200") is None
+
+
+def test_display_names_reach_scans_and_baselines(conn, home):
+    save_scan(conn, "192.168.1.0/24", [Device(PRINTER.ip, PRINTER.mac, mdns_name="HP")], T1, T1)
+    storage.set_alias(conn, PRINTER.mac, "Office printer")
+    [host] = load_scan_hosts(conn, 1)
+    assert host.name == "Office printer"
+    save_baseline(conn, home, [host], T1)
+    assert load_baseline(conn, home)[PRINTER.mac].name == "Office printer"
+
+
+def test_networks_can_be_renamed_and_removed(conn, home):
+    save_baseline(conn, home, [Host(ROUTER.ip, ROUTER.mac, open_ports={80})], T1)
+    scan_id = save_check(conn)
+    storage.set_scan_network(conn, scan_id, home)
+
+    storage.update_network(conn, home, name="Our flat")
+    storage.update_network(conn, home, gateway_mac="aa:bb:cc:00:00:01")
+    network = storage.get_network(conn, home)
+    assert (network.name, network.gateway_mac, network.baseline_devices) == (
+        "Our flat",
+        "aa:bb:cc:00:00:01",
+        1,
+    )
+
+    assert storage.remove_network(conn, home) is True
+    assert storage.remove_network(conn, home) is False
+    assert storage.list_networks(conn) == []
+    assert load_baseline(conn, home) is None  # the baseline went with it
+    assert get_scan(conn, scan_id).network_id is None  # the scan is kept
+
+
+def test_move_device_identity(conn, home):
+    old_mac, new_mac = "ce:73:6d:1e:05:a7", "9e:41:07:12:34:88"
+    save_scan(conn, "192.168.1.0/24", [Device("192.168.1.68", old_mac, "phone.local")], T1, T1)
+    save_baseline(conn, home, [Host("192.168.1.68", old_mac, open_ports={62078})], T1)
+    storage.set_alias(conn, old_mac, "My phone")
+    storage.accept_risk(conn, ("unusual_time", old_mac, None), T1)
+    save_scan(conn, "192.168.1.0/24", [Device("192.168.1.70", new_mac, "phone.local")], T2, T2)
+
+    storage.move_device_identity(conn, home, old_mac, new_mac)
+
+    baseline = load_baseline(conn, home)
+    assert set(baseline) == {new_mac}
+    assert baseline[new_mac].open_ports == {62078}
+    assert storage.find_device(conn, new_mac).alias == "My phone"
+    assert [r.key for r in storage.list_accepted_risks(conn)] == [("unusual_time", new_mac, None)]

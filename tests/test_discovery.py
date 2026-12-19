@@ -15,6 +15,7 @@ from netguard.discovery import (
     ping_command,
     ping_sweep,
 )
+from netguard.mdns import MdnsDevice
 from netguard.vendors import RANDOMIZED
 
 MACOS_ARP = """\
@@ -167,3 +168,43 @@ def test_discover_devices_nothing_found(monkeypatch):
     monkeypatch.setattr(discovery, "ping_sweep", lambda network, timeout, workers: set())
     monkeypatch.setattr(discovery, "read_arp_table", lambda: {})
     assert discover_devices(ipaddress.ip_network("10.0.0.0/24")) == []
+
+
+def test_discover_devices_adds_mdns_names_and_types(monkeypatch):
+    announced = {
+        "10.0.0.10": MdnsDevice("10.0.0.10", "Office Printer", "HP12.local", {"_ipp._tcp"}),
+        # Ignores ping, but announced itself.
+        "10.0.0.30": MdnsDevice("10.0.0.30", "Living Room", None, {"_googlecast._tcp"}),
+        "192.168.5.5": MdnsDevice("192.168.5.5", "Elsewhere"),  # not on this network
+    }
+    monkeypatch.setattr(discovery.mdns, "browse", lambda: announced)
+    monkeypatch.setattr(discovery, "ping_sweep", lambda network, timeout, workers: {"10.0.0.10"})
+    monkeypatch.setattr(discovery, "read_arp_table", lambda: {"10.0.0.30": "a4:77:33:00:00:30"})
+    monkeypatch.setattr(discovery, "lookup_hostname", lambda ip: f"host-{ip[-2:]}.lan")
+
+    devices = discover_devices(ipaddress.ip_network("10.0.0.0/24"))
+
+    assert devices == [
+        # The device's own mDNS hostname wins over the router's name for it.
+        Device("10.0.0.10", None, "HP12.local", None, "Office Printer", "printer"),
+        Device(
+            "10.0.0.30", "a4:77:33:00:00:30", "host-30.lan", None, "Living Room", "media player"
+        ),
+    ]
+
+
+def test_discover_devices_without_mdns(monkeypatch):
+    def browse():
+        raise AssertionError("mDNS should not be used")
+
+    monkeypatch.setattr(discovery.mdns, "browse", browse)
+    monkeypatch.setattr(discovery, "ping_sweep", lambda network, timeout, workers: set())
+    monkeypatch.setattr(discovery, "read_arp_table", lambda: {})
+    assert discover_devices(ipaddress.ip_network("10.0.0.0/24"), use_mdns=False) == []
+
+
+def test_hostnames_from_the_network_are_cleaned(monkeypatch):
+    monkeypatch.setattr(
+        discovery.socket, "gethostbyaddr", lambda ip: ("evil\x1b[31m.lan", [], [ip])
+    )
+    assert discovery.lookup_hostname("10.0.0.5") == "evil[31m.lan"

@@ -38,8 +38,8 @@ export function SummaryCards({ summary }: { summary: Summary }) {
         <p className="card-value">{summary.baseline_devices}</p>
         <p className="card-detail">
           {summary.baseline_saved_at
-            ? `known devices, saved ${timeAgo(summary.baseline_saved_at)}`
-            : "not saved yet: run netguard baseline save"}
+            ? `${summary.network ? `on ${summary.network.name}` : "known devices"} · saved ${timeAgo(summary.baseline_saved_at)}`
+            : "not saved for this network yet: run netguard baseline save"}
         </p>
       </div>
     </section>

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from netguard import discovery, storage
 from netguard.detector import Host
+from netguard.networks import NetworkProfile
 from netguard.port_scanner import parse_ports
 
 DB_HELP = "database file (default: ~/.netguard/netguard.db)"
@@ -88,5 +89,19 @@ def format_interval(seconds: int) -> str:
     return f"{seconds}s"
 
 
+def network_label(profile: NetworkProfile) -> str:
+    """ "Home (192.168.1.0/24)", or just the range while the network has no name."""
+    return profile.cidr if profile.name == profile.cidr else f"{profile.name} ({profile.cidr})"
+
+
 def host_name(host: Host) -> str:
-    return host.hostname or host.vendor or ""
+    return host.name or host.hostname or host.vendor or ""
+
+
+def add_mdns_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-mdns",
+        dest="mdns",
+        action="store_false",
+        help="don't ask devices for their names over mDNS / Bonjour",
+    )

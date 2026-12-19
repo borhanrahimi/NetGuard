@@ -47,8 +47,11 @@ def device_records(conn: sqlite3.Connection) -> list[dict]:
         {
             "mac": d.mac,
             "ip": d.ip,
+            "name": d.alias,
+            "mdns_name": d.mdns_name,
             "hostname": d.hostname,
             "vendor": d.vendor,
+            "device_type": d.device_type,
             "first_seen": d.first_seen.isoformat(),
             "last_seen": d.last_seen.isoformat(),
         }

@@ -84,9 +84,17 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Accepting something means saying what is accepted.** An alert row belongs to one scan, so accepting "alert #12" can't mean much by itself. `accept` turns the alert into a scope (this device + this port, a shared MAC, or unusual times) that keeps covering future checks. Some alerts deliberately can't be accepted: a new device belongs in the baseline, and a changed router MAC is too dangerous to silence.
 - **Tests that ran on my real network by accident.** After adding router detection, every `check` test still passed. That was only because they were calling the real `route` command on my Mac, whose router happens to be 192.168.1.1, the same as the test network's. On CI's Linux machines the answer would differ. The test fixture now fakes the router address too.
 
+### Phase 8: Better device identity
+
+- **Writing an mDNS client instead of adding a dependency.** The CLI has no dependencies, so I wrote a small DNS-SD client on the standard library: build PTR queries, parse responses including name compression, and group PTR/SRV/TXT/A records by device. Sending from an ordinary port makes devices reply by unicast, so it never fights the OS for port 5353. The parser treats every packet as hostile: truncated records, pointer loops, and control characters in names are all tested.
+- **Real data changed the design twice.** The first run on my network named my iPhone `B323B40F-E58A-…` and my PS5 `SpZc-0F953B`, IDs that services use as instance names. Names now only come from services where people choose them. The second surprise was bigger: my router names devices `iphone-761.lan` and `iphone-2432.lan`, a different number per MAC address, so router hostnames change exactly when a private MAC rotates. The device's own mDNS name (`Borhans-iPhone.local`) doesn't, so that is now preferred and used for matching.
+- **Two features that could undo each other.** Per-network baselines need to tell networks apart, and the obvious key, the router's MAC, is exactly what ARP spoofing changes. Keying on it would turn an attack at home into "a new network, no baseline" and silence Phase 7's alarm. The fix: when the router's MAC differs, the network still counts as home if its known devices are there. Tests cover both scenarios: a friend's network on the same 192.168.1.0/24 gets its own baseline, and a spoofed router at home is still compared with the home baseline.
+- **Convenience vs. trust.** Recognizing a phone by hostname after its MAC rotates removes false "new device" alerts, but hostnames are chosen by whoever is on the network. So matching only happens when both MACs are randomized, the old one is gone, and the name is unique on both sides, and it is still reported as an info alert, never silently.
+- **Migrating real data.** Version 4 of the schema had to change the baseline's primary key, which SQLite can't do in place, so the migration rebuilds the tables and copies the data across. Before shipping it I ran it on a copy of my real database: 18 devices and 6 ports kept, all 8 scans linked to the new network, and SQLite's foreign-key and integrity checks clean.
+
 ### Topics for later phases
 
-- Telling a genuinely new device apart from a known one that rotated its MAC
+- Using MAC-rotation matching for devices that don't announce an mDNS name
 
 ## Results
 
@@ -96,8 +104,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Monitoring (Phase 4):** a real `watch` run notified the desktop and a webhook once, then stayed quiet on the next check with the same alerts.
 - **Dashboard (Phase 5):** device list, alert timeline, and scan history for 22 real devices, refreshing every 30 seconds.
 - **Smarter alerts (Phase 7):** on my real network, accepting my laptop's MySQL alert turned the next check into "All clear", with "1 accepted alert not shown"; the router check raised nothing on a healthy network.
-- **Tests:** 249 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library.
-- **Coverage:** 97% of Python statements and branches; 97% of dashboard lines.
+- **Device identity (Phase 8):** mDNS found names or types for 5 of my 19 devices in 3 seconds, running alongside the ping sweep so checks take no longer; my home network was recognized from its known devices after the upgrade, then by its router's MAC once the baseline was saved.
+- **Tests:** 300 Python tests with `pytest` (none touch the real network or send real notifications) and 21 dashboard tests with Vitest and Testing Library.
+- **Coverage:** 96% of Python statements and branches; 97% of dashboard lines.
 - **Quality gates (Phase 6):** every push runs lint, format checks, and tests on Python 3.10 – 3.13, lints (oxlint), formats (Prettier), tests and builds the dashboard, and builds the Docker image and calls its API.
 
 ![NetGuard dashboard: device list](images/dashboard-devices.png)

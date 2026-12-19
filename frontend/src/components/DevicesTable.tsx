@@ -17,8 +17,27 @@ function matches(device: Device, filter: Filter, query: string): boolean {
   if (filter === "new" && device.in_baseline) return false;
   if (filter === "risky" && !device.open_ports?.some((p) => p.risk)) return false;
   if (!query) return true;
-  const text = [device.ip, device.mac, device.hostname, device.vendor].join(" ").toLowerCase();
+  const text = [
+    device.ip,
+    device.mac,
+    device.name,
+    device.mdns_name,
+    device.hostname,
+    device.vendor,
+    device.device_type,
+  ]
+    .join(" ")
+    .toLowerCase();
   return text.includes(query.toLowerCase());
+}
+
+/** The line under a device's name: its type and maker, e.g. "printer · HP Inc.". */
+function DeviceDetails({ device }: { device: Device }) {
+  const name = deviceName(device);
+  const vendor = device.vendor === RANDOMIZED_VENDOR ? "private (randomized) MAC" : device.vendor;
+  const parts = [device.device_type, vendor !== name ? vendor : null].filter(Boolean);
+  if (parts.length === 0) return null;
+  return <div className="muted small">{parts.join(" · ")}</div>;
 }
 
 export function DevicesTable({
@@ -89,11 +108,7 @@ export function DevicesTable({
                       {deviceName(d)}
                       {hasBaseline && !d.in_baseline && <span className="badge new">new</span>}
                     </div>
-                    {d.vendor !== deviceName(d) && (
-                      <div className="muted small">
-                        {d.vendor === RANDOMIZED_VENDOR ? "private (randomized) MAC" : d.vendor}
-                      </div>
-                    )}
+                    <DeviceDetails device={d} />
                   </td>
                   <td className="mono">{d.ip}</td>
                   <td className="mono small">{d.mac}</td>

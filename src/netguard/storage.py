@@ -14,7 +14,8 @@ from pathlib import Path
 
 from netguard.activity import Presence
 from netguard.detector import Alert, AlertKind, Host
-from netguard.discovery import Device
+from netguard.discovery import Device, normalize_mac
+from netguard.networks import NetworkProfile
 from netguard.paths import data_dir
 from netguard.port_scanner import PortResult, PortState
 from netguard.risk import Severity
@@ -104,6 +105,71 @@ MIGRATIONS = [
     -- NULLs never conflict in a UNIQUE index, so compare ports as -1 instead.
     CREATE UNIQUE INDEX accepted_risks_unique ON accepted_risks (scope, mac, IFNULL(port, -1));
     """,
+    # Version 4 (Phase 8): device names and types, and one baseline per network.
+    """
+    ALTER TABLE devices ADD COLUMN alias TEXT;          -- the name the user gave it
+    ALTER TABLE devices ADD COLUMN mdns_name TEXT;      -- the name it announces (Bonjour)
+    ALTER TABLE devices ADD COLUMN device_type TEXT;    -- e.g. "printer", "router"
+
+    CREATE TABLE networks (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        name        TEXT NOT NULL,
+        cidr        TEXT NOT NULL,
+        gateway_mac TEXT,               -- the router's MAC when the baseline was saved
+        created_at  TEXT NOT NULL
+    );
+
+    ALTER TABLE scans ADD COLUMN gateway TEXT;          -- the router's IP during the scan
+    ALTER TABLE scans ADD COLUMN network_id INTEGER REFERENCES networks(id) ON DELETE SET NULL;
+
+    -- The existing baseline becomes the baseline of the network it was saved on.
+    INSERT INTO networks (name, cidr, created_at)
+    SELECT scans.network, scans.network, MIN(baseline_devices.added_at)
+    FROM baseline_devices JOIN scans ON scans.id = baseline_devices.scan_id
+    GROUP BY scans.network;
+    INSERT INTO networks (name, cidr, created_at)  -- saved without a scan: keep, unmatched
+    SELECT 'Baseline', 'unknown', MIN(added_at) FROM baseline_devices
+    WHERE scan_id IS NULL HAVING COUNT(*) > 0;
+    UPDATE scans SET network_id = (SELECT id FROM networks WHERE cidr = scans.network);
+
+    -- SQLite can't change a primary key, so the baseline tables are rebuilt.
+    CREATE TABLE baseline_devices_v4 (
+        network_id    INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+        mac           TEXT NOT NULL,
+        ip            TEXT NOT NULL,
+        hostname      TEXT,
+        vendor        TEXT,
+        checked_ports TEXT NOT NULL,
+        added_at      TEXT NOT NULL,
+        scan_id       INTEGER REFERENCES scans(id),
+        PRIMARY KEY (network_id, mac)
+    );
+    INSERT INTO baseline_devices_v4
+    SELECT
+        COALESCE(
+            (SELECT network_id FROM scans WHERE scans.id = old.scan_id),
+            (SELECT id FROM networks WHERE cidr = 'unknown')
+        ),
+        old.mac, old.ip, old.hostname, old.vendor, old.checked_ports, old.added_at, old.scan_id
+    FROM baseline_devices AS old;
+    CREATE TABLE baseline_ports_copy AS
+        SELECT b.network_id, p.mac, p.port
+        FROM baseline_ports AS p JOIN baseline_devices_v4 AS b ON b.mac = p.mac;
+    DROP TABLE baseline_ports;
+    DROP TABLE baseline_devices;
+    ALTER TABLE baseline_devices_v4 RENAME TO baseline_devices;
+
+    CREATE TABLE baseline_ports (
+        network_id  INTEGER NOT NULL,
+        mac         TEXT NOT NULL,
+        port        INTEGER NOT NULL,
+        PRIMARY KEY (network_id, mac, port),
+        FOREIGN KEY (network_id, mac)
+            REFERENCES baseline_devices(network_id, mac) ON DELETE CASCADE
+    );
+    INSERT INTO baseline_ports SELECT network_id, mac, port FROM baseline_ports_copy;
+    DROP TABLE baseline_ports_copy;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -117,6 +183,14 @@ class StoredDevice:
     vendor: str | None
     first_seen: datetime
     last_seen: datetime
+    alias: str | None = None
+    mdns_name: str | None = None
+    device_type: str | None = None
+
+    @property
+    def name(self) -> str | None:
+        """The name to show: the user's own, else the one the device announces."""
+        return self.alias or self.mdns_name
 
 
 @dataclass
@@ -128,6 +202,8 @@ class ScanRecord:
     device_count: int
     checked_ports: list[int] | None  # None for discovery-only scans
     alert_count: int = 0
+    gateway: str | None = None  # the router's IP during the scan
+    network_id: int | None = None  # the saved network it was recognized as
 
 
 @dataclass
@@ -207,6 +283,8 @@ def save_scan(
     finished_at: datetime,
     checked_ports: list[int] | None = None,
     port_results: dict[str, list[PortResult]] | None = None,
+    gateway: str | None = None,
+    network_id: int | None = None,
 ) -> int:
     """Save one run and update the known devices. Returns the scan id.
 
@@ -216,13 +294,15 @@ def save_scan(
     seen = finished_at.isoformat()
     with conn:  # one transaction: either everything is saved or nothing is
         cursor = conn.execute(
-            "INSERT INTO scans (network, started_at, finished_at, checked_ports)"
-            " VALUES (?, ?, ?, ?)",
+            "INSERT INTO scans (network, started_at, finished_at, checked_ports, gateway,"
+            " network_id) VALUES (?, ?, ?, ?, ?, ?)",
             (
                 network,
                 started_at.isoformat(),
                 finished_at.isoformat(),
                 None if checked_ports is None else join_ports(checked_ports),
+                gateway,
+                network_id,
             ),
         )
         scan_id = cursor.lastrowid
@@ -232,15 +312,27 @@ def save_scan(
                 # COALESCE keeps the old hostname/vendor if this scan didn't find one.
                 conn.execute(
                     """
-                    INSERT INTO devices (mac, ip, hostname, vendor, first_seen, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO devices
+                        (mac, ip, hostname, vendor, mdns_name, device_type, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (mac) DO UPDATE SET
                         ip = excluded.ip,
                         hostname = COALESCE(excluded.hostname, devices.hostname),
                         vendor = COALESCE(excluded.vendor, devices.vendor),
+                        mdns_name = COALESCE(excluded.mdns_name, devices.mdns_name),
+                        device_type = COALESCE(excluded.device_type, devices.device_type),
                         last_seen = excluded.last_seen
                     """,
-                    (device.mac, device.ip, device.hostname, device.vendor, seen, seen),
+                    (
+                        device.mac,
+                        device.ip,
+                        device.hostname,
+                        device.vendor,
+                        device.mdns_name,
+                        device.device_type,
+                        seen,
+                        seen,
+                    ),
                 )
             conn.execute(
                 "INSERT INTO scan_devices (scan_id, ip, mac, hostname) VALUES (?, ?, ?, ?)",
@@ -257,18 +349,43 @@ def save_scan(
 def list_devices(conn: sqlite3.Connection) -> list[StoredDevice]:
     """All devices ever seen, sorted by IP address."""
     rows = conn.execute("SELECT * FROM devices").fetchall()
-    devices = [
-        StoredDevice(
-            mac=row["mac"],
-            ip=row["ip"],
-            hostname=row["hostname"],
-            vendor=row["vendor"],
-            first_seen=datetime.fromisoformat(row["first_seen"]),
-            last_seen=datetime.fromisoformat(row["last_seen"]),
-        )
-        for row in rows
-    ]
+    devices = [stored_device(row) for row in rows]
     return sorted(devices, key=lambda d: ipaddress.ip_address(d.ip))
+
+
+def stored_device(row: sqlite3.Row) -> StoredDevice:
+    return StoredDevice(
+        mac=row["mac"],
+        ip=row["ip"],
+        hostname=row["hostname"],
+        vendor=row["vendor"],
+        first_seen=datetime.fromisoformat(row["first_seen"]),
+        last_seen=datetime.fromisoformat(row["last_seen"]),
+        alias=row["alias"],
+        mdns_name=row["mdns_name"],
+        device_type=row["device_type"],
+    )
+
+
+def find_device(conn: sqlite3.Connection, ip_or_mac: str) -> StoredDevice | None:
+    """A device by MAC address, or by IP address (the device seen there most recently)."""
+    try:
+        ipaddress.ip_address(ip_or_mac)
+    except ValueError:
+        row = conn.execute(
+            "SELECT * FROM devices WHERE mac = ?", (normalize_mac(ip_or_mac),)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM devices WHERE ip = ? ORDER BY last_seen DESC LIMIT 1", (ip_or_mac,)
+        ).fetchone()
+    return stored_device(row) if row else None
+
+
+def set_alias(conn: sqlite3.Connection, mac: str, alias: str | None) -> None:
+    """Give a device its own name, or remove it with None."""
+    with conn:
+        conn.execute("UPDATE devices SET alias = ? WHERE mac = ?", (alias, mac))
 
 
 SCAN_QUERY = """
@@ -304,6 +421,8 @@ def fetch_scans(
             finished_at=datetime.fromisoformat(row["finished_at"]),
             device_count=row["device_count"],
             alert_count=row["alert_count"],
+            gateway=row["gateway"],
+            network_id=row["network_id"],
             checked_ports=None
             if row["checked_ports"] is None
             else split_ports(row["checked_ports"]),
@@ -321,7 +440,8 @@ def load_scan_hosts(conn: sqlite3.Connection, scan_id: int) -> list[Host]:
 
     rows = conn.execute(
         """
-        SELECT scan_devices.ip, scan_devices.mac, scan_devices.hostname, devices.vendor
+        SELECT scan_devices.ip, scan_devices.mac, scan_devices.hostname, devices.vendor,
+            COALESCE(devices.alias, devices.mdns_name) AS name
         FROM scan_devices LEFT JOIN devices ON devices.mac = scan_devices.mac
         WHERE scan_devices.scan_id = ?
         """,
@@ -334,6 +454,7 @@ def load_scan_hosts(conn: sqlite3.Connection, scan_id: int) -> list[Host]:
             hostname=row["hostname"],
             vendor=row["vendor"],
             checked_ports=set(checked),
+            name=row["name"],
         )
         for row in rows
     }
@@ -391,35 +512,106 @@ def presence_history(conn: sqlite3.Connection, network: str, since: datetime) ->
     return list(scans.values())
 
 
+# --- Networks ----------------------------------------------------------------
+
+
+def list_networks(conn: sqlite3.Connection) -> list[NetworkProfile]:
+    rows = conn.execute(
+        """
+        SELECT networks.*, COUNT(baseline_devices.mac) AS baseline_devices
+        FROM networks LEFT JOIN baseline_devices ON baseline_devices.network_id = networks.id
+        GROUP BY networks.id ORDER BY networks.id
+        """
+    ).fetchall()
+    return [
+        NetworkProfile(
+            id=row["id"],
+            name=row["name"],
+            cidr=row["cidr"],
+            gateway_mac=row["gateway_mac"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            baseline_devices=row["baseline_devices"],
+        )
+        for row in rows
+    ]
+
+
+def get_network(conn: sqlite3.Connection, network_id: int) -> NetworkProfile | None:
+    return next((n for n in list_networks(conn) if n.id == network_id), None)
+
+
+def create_network(
+    conn: sqlite3.Connection,
+    name: str,
+    cidr: str,
+    gateway_mac: str | None,
+    created_at: datetime,
+) -> int:
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO networks (name, cidr, gateway_mac, created_at) VALUES (?, ?, ?, ?)",
+            (name, cidr, gateway_mac, created_at.isoformat()),
+        )
+    return cursor.lastrowid
+
+
+def update_network(
+    conn: sqlite3.Connection,
+    network_id: int,
+    name: str | None = None,
+    gateway_mac: str | None = None,
+) -> None:
+    """Change a network's name and/or router MAC; None leaves a value as it is."""
+    with conn:
+        conn.execute(
+            "UPDATE networks SET name = COALESCE(?, name), gateway_mac = COALESCE(?, gateway_mac)"
+            " WHERE id = ?",
+            (name, gateway_mac, network_id),
+        )
+
+
+def remove_network(conn: sqlite3.Connection, network_id: int) -> bool:
+    """Forget a network and its baseline (scans are kept). False if there was none."""
+    with conn:
+        cursor = conn.execute("DELETE FROM networks WHERE id = ?", (network_id,))
+    return cursor.rowcount > 0
+
+
+def set_scan_network(conn: sqlite3.Connection, scan_id: int, network_id: int) -> None:
+    with conn:
+        conn.execute("UPDATE scans SET network_id = ? WHERE id = ?", (network_id, scan_id))
+
+
 # --- Baseline ----------------------------------------------------------------
 
 
 def save_baseline(
     conn: sqlite3.Connection,
+    network_id: int,
     hosts: Iterable[Host],
     added_at: datetime,
     scan_id: int | None = None,
     merge: bool = False,
 ) -> int:
-    """Make these hosts the known-good state. Returns how many devices were saved.
+    """Make these hosts the known-good state of a network. Returns how many were saved.
 
-    With merge=False the old baseline is replaced; with merge=True these hosts are
-    added or updated and every other known device is kept.
+    With merge=False the network's old baseline is replaced; with merge=True these
+    hosts are added or updated and every other known device is kept.
     Hosts without a MAC address are skipped: they can't be recognized later.
     """
     count = 0
     with conn:
         if not merge:
-            conn.execute("DELETE FROM baseline_devices")
+            conn.execute("DELETE FROM baseline_devices WHERE network_id = ?", (network_id,))
         for host in hosts:
             if not host.mac:
                 continue
             conn.execute(
                 """
                 INSERT INTO baseline_devices
-                    (mac, ip, hostname, vendor, checked_ports, added_at, scan_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (mac) DO UPDATE SET
+                    (network_id, mac, ip, hostname, vendor, checked_ports, added_at, scan_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (network_id, mac) DO UPDATE SET
                     ip = excluded.ip,
                     hostname = excluded.hostname,
                     vendor = excluded.vendor,
@@ -428,6 +620,7 @@ def save_baseline(
                     scan_id = excluded.scan_id
                 """,
                 (
+                    network_id,
                     host.mac,
                     host.ip,
                     host.hostname,
@@ -437,18 +630,28 @@ def save_baseline(
                     scan_id,
                 ),
             )
-            conn.execute("DELETE FROM baseline_ports WHERE mac = ?", (host.mac,))
+            conn.execute(
+                "DELETE FROM baseline_ports WHERE network_id = ? AND mac = ?",
+                (network_id, host.mac),
+            )
             conn.executemany(
-                "INSERT INTO baseline_ports (mac, port) VALUES (?, ?)",
-                [(host.mac, port) for port in sorted(host.open_ports)],
+                "INSERT INTO baseline_ports (network_id, mac, port) VALUES (?, ?, ?)",
+                [(network_id, host.mac, port) for port in sorted(host.open_ports)],
             )
             count += 1
     return count
 
 
-def load_baseline(conn: sqlite3.Connection) -> dict[str, Host] | None:
-    """The baseline as MAC -> Host, or None if no baseline has been saved."""
-    rows = conn.execute("SELECT * FROM baseline_devices").fetchall()
+def load_baseline(conn: sqlite3.Connection, network_id: int) -> dict[str, Host] | None:
+    """A network's baseline as MAC -> Host, or None if it has none."""
+    rows = conn.execute(
+        """
+        SELECT baseline_devices.*, COALESCE(devices.alias, devices.mdns_name) AS name
+        FROM baseline_devices LEFT JOIN devices ON devices.mac = baseline_devices.mac
+        WHERE baseline_devices.network_id = ?
+        """,
+        (network_id,),
+    ).fetchall()
     if not rows:
         return None
     baseline = {
@@ -458,29 +661,59 @@ def load_baseline(conn: sqlite3.Connection) -> dict[str, Host] | None:
             hostname=row["hostname"],
             vendor=row["vendor"],
             checked_ports=set(split_ports(row["checked_ports"])),
+            name=row["name"],
         )
         for row in rows
     }
-    for row in conn.execute("SELECT mac, port FROM baseline_ports"):
+    ports = conn.execute("SELECT mac, port FROM baseline_ports WHERE network_id = ?", (network_id,))
+    for row in ports:
         baseline[row["mac"]].open_ports.add(row["port"])
     return baseline
 
 
-def baseline_networks(conn: sqlite3.Connection) -> set[str]:
-    """The networks the baseline's devices were saved from, e.g. {"192.168.1.0/24"}."""
-    rows = conn.execute(
-        """
-        SELECT DISTINCT scans.network FROM baseline_devices
-        JOIN scans ON scans.id = baseline_devices.scan_id
-        """
-    ).fetchall()
-    return {row["network"] for row in rows}
+def baseline_macs(conn: sqlite3.Connection) -> dict[int, set[str]]:
+    """Network id -> the MACs in its baseline, for recognizing networks."""
+    macs: dict[int, set[str]] = {}
+    for row in conn.execute("SELECT network_id, mac FROM baseline_devices"):
+        macs.setdefault(row["network_id"], set()).add(row["mac"])
+    return macs
 
 
-def baseline_saved_at(conn: sqlite3.Connection) -> datetime | None:
-    """When the baseline was last changed."""
-    value = conn.execute("SELECT MAX(added_at) FROM baseline_devices").fetchone()[0]
+def baseline_saved_at(conn: sqlite3.Connection, network_id: int) -> datetime | None:
+    """When a network's baseline was last changed."""
+    value = conn.execute(
+        "SELECT MAX(added_at) FROM baseline_devices WHERE network_id = ?", (network_id,)
+    ).fetchone()[0]
     return datetime.fromisoformat(value) if value else None
+
+
+def move_device_identity(conn: sqlite3.Connection, network_id: int, old: str, new: str) -> None:
+    """A known device now uses a new MAC: move its baseline entry, name, and accepted risks."""
+    with conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO baseline_devices
+                (network_id, mac, ip, hostname, vendor, checked_ports, added_at, scan_id)
+            SELECT network_id, ?, ip, hostname, vendor, checked_ports, added_at, scan_id
+            FROM baseline_devices WHERE network_id = ? AND mac = ?
+            """,
+            (new, network_id, old),
+        )
+        conn.execute(
+            "UPDATE OR IGNORE baseline_ports SET mac = ? WHERE network_id = ? AND mac = ?",
+            (new, network_id, old),
+        )
+        conn.execute(
+            "DELETE FROM baseline_devices WHERE network_id = ? AND mac = ?", (network_id, old)
+        )
+        conn.execute(
+            """
+            UPDATE devices SET alias = (SELECT alias FROM devices WHERE mac = ?)
+            WHERE mac = ? AND alias IS NULL
+            """,
+            (old, new),
+        )
+        conn.execute("UPDATE OR IGNORE accepted_risks SET mac = ? WHERE mac = ?", (new, old))
 
 
 # --- Alerts ------------------------------------------------------------------

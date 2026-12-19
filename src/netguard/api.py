@@ -50,12 +50,15 @@ class Port(BaseModel):
 class Device(BaseModel):
     mac: str
     ip: str
+    name: str | None  # the name the user gave it
+    mdns_name: str | None  # the name it announces over mDNS / Bonjour
     hostname: str | None
     vendor: str | None
+    device_type: str | None  # e.g. "printer", "router"
     first_seen: datetime
     last_seen: datetime
     online: bool  # seen in the latest scan
-    in_baseline: bool
+    in_baseline: bool  # in the baseline of the latest scan's network
     open_ports: list[Port] | None  # None: never port-checked
 
 
@@ -67,11 +70,13 @@ class Scan(BaseModel):
     device_count: int
     checked_ports: list[int] | None  # None: discovery-only scan
     alert_count: int
+    network_id: int | None  # the saved network it was recognized as
 
 
 class ScanHost(BaseModel):
     ip: str
     mac: str | None
+    name: str | None  # the user's name for it, else the one it announces
     hostname: str | None
     vendor: str | None
     open_ports: list[Port]
@@ -97,14 +102,25 @@ class ScanDetail(Scan):
 class BaselineDevice(BaseModel):
     mac: str
     ip: str
+    name: str | None
     hostname: str | None
     vendor: str | None
     open_ports: list[Port]
 
 
+class Network(BaseModel):
+    id: int
+    name: str
+    cidr: str
+    gateway_mac: str | None
+    created_at: datetime
+    baseline_devices: int
+
+
 class Summary(BaseModel):
     version: str
     latest_scan: Scan | None
+    network: Network | None  # the latest scan's network, if it has a baseline
     known_devices: int
     online_devices: int
     baseline_devices: int
@@ -149,6 +165,7 @@ def host_model(host: Host) -> ScanHost:
     return ScanHost(
         ip=host.ip,
         mac=host.mac,
+        name=host.name,
         hostname=host.hostname,
         vendor=host.vendor,
         open_ports=[port_info(p) for p in sorted(host.open_ports)],
@@ -158,6 +175,16 @@ def host_model(host: Host) -> ScanHost:
 def latest_scan(conn: sqlite3.Connection) -> storage.ScanRecord | None:
     scans = storage.list_scans(conn, limit=1)
     return scans[0] if scans else None
+
+
+def current_baseline(
+    conn: sqlite3.Connection, latest: storage.ScanRecord | None
+) -> tuple[storage.NetworkProfile | None, dict[str, Host]]:
+    """The network of the latest scan and its baseline (empty if it has none)."""
+    if latest is None or latest.network_id is None:
+        return None, {}
+    profile = storage.get_network(conn, latest.network_id)
+    return profile, storage.load_baseline(conn, latest.network_id) or {}
 
 
 def online_macs(conn: sqlite3.Connection, latest: storage.ScanRecord | None) -> set[str]:
@@ -196,7 +223,7 @@ def create_app(db_path: Path | None = None, dashboard_dir: Path = DASHBOARD_DIR)
         latest = latest_scan(conn)
         online = online_macs(conn, latest)
         ports = storage.latest_open_ports(conn)
-        baseline = storage.load_baseline(conn) or {}
+        profile, baseline = current_baseline(conn, latest)
         counts = {severity: 0 for severity in Severity}
         if latest:
             for item in storage.list_alerts(conn, limit=-1, scan_id=latest.id):
@@ -204,25 +231,30 @@ def create_app(db_path: Path | None = None, dashboard_dir: Path = DASHBOARD_DIR)
         return Summary(
             version=__version__,
             latest_scan=scan_model(latest) if latest else None,
+            network=Network(**vars(profile)) if profile else None,
             known_devices=len(storage.list_devices(conn)),
             online_devices=len(online),
             baseline_devices=len(baseline),
-            baseline_saved_at=storage.baseline_saved_at(conn),
+            baseline_saved_at=storage.baseline_saved_at(conn, profile.id) if profile else None,
             open_ports=sum(len(ports.get(mac, [])) for mac in online),
             latest_alerts=counts,
         )
 
     @app.get("/api/devices")
     def devices(conn: Conn) -> list[Device]:
-        online = online_macs(conn, latest_scan(conn))
-        baseline = storage.load_baseline(conn) or {}
+        latest = latest_scan(conn)
+        online = online_macs(conn, latest)
+        _, baseline = current_baseline(conn, latest)
         ports = storage.latest_open_ports(conn)
         return [
             Device(
                 mac=d.mac,
                 ip=d.ip,
+                name=d.alias,
+                mdns_name=d.mdns_name,
                 hostname=d.hostname,
                 vendor=d.vendor,
+                device_type=d.device_type,
                 first_seen=d.first_seen,
                 last_seen=d.last_seen,
                 online=d.mac in online,
@@ -257,13 +289,23 @@ def create_app(db_path: Path | None = None, dashboard_dir: Path = DASHBOARD_DIR)
         stored = storage.list_alerts(conn, limit=limit, min_severity=severity)
         return [alert_model(a) for a in stored]
 
+    @app.get("/api/networks")
+    def networks(conn: Conn) -> list[Network]:
+        return [Network(**vars(p)) for p in storage.list_networks(conn)]
+
     @app.get("/api/baseline")
-    def baseline(conn: Conn) -> list[BaselineDevice]:
-        hosts = (storage.load_baseline(conn) or {}).values()
+    def baseline(conn: Conn, network_id: int | None = None) -> list[BaselineDevice]:
+        """The baseline of a network; by default, of the latest scan's network."""
+        if network_id is None:
+            _, current = current_baseline(conn, latest_scan(conn))
+            hosts = current.values()
+        else:
+            hosts = (storage.load_baseline(conn, network_id) or {}).values()
         return [
             BaselineDevice(
                 mac=h.mac,
                 ip=h.ip,
+                name=h.name,
                 hostname=h.hostname,
                 vendor=h.vendor,
                 open_ports=[port_info(p) for p in sorted(h.open_ports)],

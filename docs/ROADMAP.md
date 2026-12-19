@@ -76,14 +76,14 @@ Goal: catch real attacks, and stop repeating alerts the user has already accepte
 - [x] "Accepted risks" list: mark a specific alert (e.g. MySQL on my laptop) as known so it stops warning (`netguard accept ID`, `accepted`, `unaccept`)
 - [x] Learn when each device is usually online and flag unusual activity (e.g. the printer at 3 AM)
 
-## Phase 8 — Better device identity ⏳
+## Phase 8 — Better device identity ✅
 
 Goal: fewer "Unknown device" rows and fewer false "new device" alerts.
 
-- [ ] Discover device names and types over mDNS / Bonjour (printers, TVs, speakers)
-- [ ] Let users give devices their own names (e.g. "Living room speaker")
-- [ ] Recognize a known device whose randomized MAC address changed (match by hostname)
-- [ ] Separate baselines for several networks (home, office), picked automatically
+- [x] Discover device names and types over mDNS / Bonjour (printers, TVs, speakers), with no extra packages
+- [x] Let users give devices their own names (`netguard name 192.168.1.31 "Living room speaker"`)
+- [x] Recognize a known device whose randomized MAC address changed (match by its own mDNS hostname)
+- [x] Separate baselines for several networks (home, office), recognized by address range + router MAC (`netguard networks`)
 
 ## Phase 9 — Dashboard actions ⏳
 

@@ -15,6 +15,7 @@ NOT_ACCEPTABLE = {
     AlertKind.NEW_DEVICE: "if the device is yours, add it with 'netguard baseline save --merge'",
     AlertKind.DEVICE_OFFLINE: "if the device is gone for good, run 'netguard baseline save'",
     AlertKind.PORT_CLOSED: "save the baseline again to record the closed port",
+    AlertKind.MAC_CHANGED: "nothing to accept: the baseline already follows the new MAC",
     AlertKind.GATEWAY_CHANGED: (
         "a changed router MAC is never accepted; if you replaced the router, "
         "run 'netguard baseline save'"

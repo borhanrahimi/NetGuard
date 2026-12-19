@@ -13,11 +13,14 @@ from netguard.port_scanner import PortResult, PortState  # noqa: E402
 from netguard.risk import Severity  # noqa: E402
 from netguard.storage import (  # noqa: E402
     connect,
+    create_network,
     list_scans,
     load_scan_hosts,
     save_alerts,
     save_baseline,
     save_scan,
+    set_alias,
+    set_scan_network,
 )
 
 T1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
@@ -47,7 +50,9 @@ def db(tmp_path):
         [23, 80, 443, 554],
         {ROUTER.ip: open_ports(80, 443), CAMERA.ip: open_ports(554)},
     )
-    save_baseline(conn, load_scan_hosts(conn, first), T1, scan_id=first)
+    home = create_network(conn, "Home", "192.168.1.0/24", ROUTER.mac, T1)
+    set_scan_network(conn, first, home)
+    save_baseline(conn, home, load_scan_hosts(conn, first), T1, scan_id=first)
     second = save_scan(
         conn,
         "192.168.1.0/24",
@@ -56,6 +61,8 @@ def db(tmp_path):
         T2,
         [23, 80, 443, 554],
         {ROUTER.ip: open_ports(23, 80, 443)},
+        gateway=ROUTER.ip,
+        network_id=home,
     )
     save_alerts(
         conn,
@@ -199,3 +206,54 @@ def test_connection_can_move_between_threads(db):
     thread.join()
     conn.close()
     assert result == [2]
+
+
+def test_summary_names_the_network(client):
+    network = client.get("/api/summary").json()["network"]
+    assert (network["name"], network["cidr"], network["gateway_mac"]) == (
+        "Home",
+        "192.168.1.0/24",
+        ROUTER.mac,
+    )
+
+
+def test_networks(client):
+    [network] = client.get("/api/networks").json()
+    assert (network["id"], network["name"], network["baseline_devices"]) == (1, "Home", 2)
+
+
+def test_baseline_of_a_given_network(client):
+    assert len(client.get("/api/baseline?network_id=1").json()) == 2
+    assert client.get("/api/baseline?network_id=99").json() == []
+
+
+def test_device_names_and_types(db, tmp_path):
+    conn = connect(db)
+    save_scan(
+        conn, "192.168.1.0/24", [Device(CAMERA.ip, CAMERA.mac, None, None, "Cam", "camera")], T2, T2
+    )
+    set_alias(conn, CAMERA.mac, "Front door camera")
+    conn.close()
+    client = TestClient(create_app(db, dashboard_dir=tmp_path / "no-dashboard"))
+
+    camera = next(d for d in client.get("/api/devices").json() if d["mac"] == CAMERA.mac)
+    assert (camera["name"], camera["mdns_name"], camera["device_type"]) == (
+        "Front door camera",
+        "Cam",
+        "camera",
+    )
+    [host] = client.get("/api/scans/3").json()["hosts"]
+    assert host["name"] == "Front door camera"
+
+
+def test_summary_when_the_latest_network_has_no_baseline(db, tmp_path):
+    conn = connect(db)
+    save_scan(conn, "10.0.0.0/24", [Device("10.0.0.5", "3c:22:fb:00:00:05")], T2, T2)
+    conn.close()
+    client = TestClient(create_app(db, dashboard_dir=tmp_path / "no-dashboard"))
+
+    summary = client.get("/api/summary").json()
+    assert summary["network"] is None
+    assert summary["baseline_devices"] == 0
+    assert client.get("/api/baseline").json() == []
+    assert not any(d["in_baseline"] for d in client.get("/api/devices").json())

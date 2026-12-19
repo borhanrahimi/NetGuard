@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from netguard import discovery, host_info, port_scanner, storage, vendors
 from netguard.cli.common import (
     add_db_option,
+    add_mdns_option,
     db_path,
     format_time,
     network_arg,
@@ -74,6 +75,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=discovery.DEFAULT_WORKERS,
         help="number of hosts to ping at the same time (default: %(default)s)",
     )
+    add_mdns_option(discover)
     add_db_option(discover)
     discover.add_argument(
         "--no-save", action="store_true", help="print the results without saving them"
@@ -136,7 +138,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
     started_at = datetime.now(timezone.utc)
     devices = discovery.discover_devices(
-        network, timeout=args.timeout, workers=args.workers, vendors=vendor_table
+        network,
+        timeout=args.timeout,
+        workers=args.workers,
+        vendors=vendor_table,
+        use_mdns=args.mdns,
     )
     finished_at = datetime.now(timezone.utc)
 
@@ -213,18 +219,21 @@ def print_scan_summary(results: list[PortResult], elapsed: float) -> None:
 
 
 def print_devices(devices: list[Device]) -> None:
-    print(f"{'IP':<16}{'MAC':<19}{'VENDOR':<28}HOSTNAME")
+    print(f"{'IP':<16}{'MAC':<19}{'VENDOR':<26}{'TYPE':<14}NAME")
     for device in devices:
-        vendor = shorten(device.vendor or "unknown", 26)
-        print(f"{device.ip:<16}{device.mac or 'unknown':<19}{vendor:<28}{device.hostname or ''}")
+        vendor = shorten(device.vendor or "unknown", 24)
+        kind = shorten(device.device_type or "", 12)
+        name = device.mdns_name or device.hostname or ""
+        print(f"{device.ip:<16}{device.mac or 'unknown':<19}{vendor:<26}{kind:<14}{name}")
 
 
 def print_stored_devices(devices: list[storage.StoredDevice]) -> None:
-    print(f"{'IP':<16}{'MAC':<19}{'VENDOR':<28}{'HOSTNAME':<26}LAST SEEN")
+    print(f"{'IP':<16}{'MAC':<19}{'VENDOR':<26}{'TYPE':<14}{'NAME':<28}LAST SEEN")
     for device in devices:
-        vendor = shorten(device.vendor or "unknown", 26)
-        hostname = shorten(device.hostname or "", 24)
+        vendor = shorten(device.vendor or "unknown", 24)
+        kind = shorten(device.device_type or "", 12)
+        name = shorten(device.name or device.hostname or "", 26)
         print(
-            f"{device.ip:<16}{device.mac:<19}{vendor:<28}{hostname:<26}"
+            f"{device.ip:<16}{device.mac:<19}{vendor:<26}{kind:<14}{name:<28}"
             f"{format_time(device.last_seen)}"
         )

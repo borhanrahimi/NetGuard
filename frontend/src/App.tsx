@@ -61,6 +61,7 @@ export default function App() {
   }, [load]);
 
   const latest = data?.summary.latest_scan;
+  const network = data?.summary.network;
   const tabs: { id: Tab; label: string; count?: number }[] = data
     ? [
         { id: "devices", label: "Devices", count: data.devices.length },
@@ -76,6 +77,7 @@ export default function App() {
           <h1>NetGuard</h1>
           {latest && (
             <p className="muted">
+              {network && network.name !== latest.network ? `${network.name} · ` : ""}
               {latest.network} · last scan{" "}
               <span title={formatDateTime(latest.finished_at)}>{timeAgo(latest.finished_at)}</span>
             </p>

@@ -7,6 +7,7 @@ from netguard.detector import (
     acceptance_key,
     compare,
     describe,
+    match_rotated_macs,
     port_label,
     remove_accepted,
 )
@@ -287,3 +288,72 @@ def test_remove_accepted():
 
     assert kept == [telnet]
     assert hidden == 2
+
+
+# --- Names and rotated private MACs -------------------------------------------------
+
+OLD_PHONE_MAC = "ce:73:6d:1e:05:a7"  # randomized: the "locally administered" bit is set
+NEW_PHONE_MAC = "9e:41:07:12:34:88"
+
+
+def phone(mac: str = OLD_PHONE_MAC, **changes) -> Host:
+    values = dict(
+        ip="192.168.1.68",
+        mac=mac,
+        hostname="Borhans-iPhone.local",
+        vendor=RANDOMIZED,
+        open_ports=set(),
+        checked_ports=CHECKED,
+    )
+    values.update(changes)
+    return Host(**values)
+
+
+def test_describe_prefers_the_display_name():
+    assert describe(printer(name="Office printer")) == "192.168.1.91 (Office printer, HP Inc.)"
+
+
+def test_known_phone_with_a_new_private_mac():
+    rotated = phone(NEW_PHONE_MAC, ip="192.168.1.70", hostname="borhans-iphone.lan")
+
+    assert match_rotated_macs(baseline_of(router(), phone()), [router(), rotated]) == {
+        NEW_PHONE_MAC: OLD_PHONE_MAC
+    }
+    [alert] = compare(baseline_of(router(), phone()), [router(), rotated])
+    assert (alert.severity, alert.kind, alert.mac) == (
+        Severity.INFO,
+        AlertKind.MAC_CHANGED,
+        NEW_PHONE_MAC,
+    )
+    assert f"from {OLD_PHONE_MAC} to {NEW_PHONE_MAC}" in alert.message
+
+
+def test_rotated_phone_is_still_compared_with_its_baseline_ports():
+    rotated = phone(NEW_PHONE_MAC, open_ports={23})
+    alerts = compare(baseline_of(phone()), [rotated])
+    assert kinds(alerts) == [
+        (Severity.CRITICAL, AlertKind.PORT_OPENED, "192.168.1.68", 23),
+        (Severity.INFO, AlertKind.MAC_CHANGED, "192.168.1.68", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "baseline, current",
+    [
+        # The old MAC is still here: two devices, not one that changed.
+        ([phone()], [phone(), phone(NEW_PHONE_MAC, ip="192.168.1.70")]),
+        # A real (non-randomized) MAC never rotates.
+        ([phone("3c:22:fb:00:00:68")], [phone(NEW_PHONE_MAC)]),
+        ([phone()], [phone("3c:22:fb:00:00:68")]),
+        # Different hostnames.
+        ([phone()], [phone(NEW_PHONE_MAC, hostname="someone-else.lan")]),
+        # Two known phones share the name: no guessing.
+        ([phone(), phone("ce:73:6d:00:00:02", ip="192.168.1.69")], [phone(NEW_PHONE_MAC)]),
+        # Two new phones claim the name.
+        ([phone()], [phone(NEW_PHONE_MAC), phone("9e:41:07:00:00:02", ip="192.168.1.71")]),
+        # No hostname at all.
+        ([phone(hostname=None)], [phone(NEW_PHONE_MAC, hostname=None)]),
+    ],
+)
+def test_no_match_unless_it_is_unambiguous(baseline, current):
+    assert match_rotated_macs(baseline_of(*baseline), current) == {}

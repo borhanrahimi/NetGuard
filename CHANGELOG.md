@@ -2,6 +2,22 @@
 
 All notable changes to NetGuard. Versions follow the [roadmap](docs/ROADMAP.md) phases.
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- mDNS / Bonjour discovery (standard library only): devices' own names ("Living Room TV") and types (printer, media player, speaker, Apple device, smart home, computer). Runs during the ping sweep, so checks take no longer; `--no-mdns` turns it off.
+- `netguard name DEVICE "My name"` (and `--clear`): your own device names, shown in the CLI, alerts, and dashboard.
+- One baseline per network. A network is recognized by its address range and router MAC, or by its known devices if the router's MAC changed (so ARP spoofing at home is still caught). `baseline save --name Home`, `netguard networks`, `networks rename`, `networks remove`.
+- A known device whose private (randomized) MAC changed is recognized by its hostname: an info alert instead of "new device" + "device not seen", and its baseline entry, name, and accepted risks move to the new MAC.
+- The router is labeled as such. The dashboard shows device names and types, and the network's name.
+- API: `name`, `mdns_name`, `device_type` on devices; `network` in the summary; `GET /api/networks`; `GET /api/baseline?network_id=`.
+- Database schema version 4; existing databases (and their baseline) upgrade automatically.
+
+### Changed
+- A device's own mDNS hostname is preferred over the router's name for it.
+- Hostnames from the network are cleaned of control characters before they are shown.
+- Device exports include `name`, `mdns_name`, and `device_type`.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

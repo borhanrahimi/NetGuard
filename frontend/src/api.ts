@@ -12,8 +12,11 @@ export interface Port {
 export interface Device {
   mac: string;
   ip: string;
+  name: string | null; // the name the user gave it
+  mdns_name: string | null; // the name it announces over mDNS / Bonjour
   hostname: string | null;
   vendor: string | null;
+  device_type: string | null; // e.g. "printer", "router"
   first_seen: string;
   last_seen: string;
   online: boolean;
@@ -29,6 +32,7 @@ export interface Scan {
   device_count: number;
   checked_ports: number[] | null;
   alert_count: number;
+  network_id: number | null;
 }
 
 export interface Alert {
@@ -46,6 +50,7 @@ export interface Alert {
 export interface ScanHost {
   ip: string;
   mac: string | null;
+  name: string | null;
   hostname: string | null;
   vendor: string | null;
   open_ports: Port[];
@@ -56,9 +61,19 @@ export interface ScanDetail extends Scan {
   alerts: Alert[];
 }
 
+export interface Network {
+  id: number;
+  name: string;
+  cidr: string;
+  gateway_mac: string | null;
+  created_at: string;
+  baseline_devices: number;
+}
+
 export interface Summary {
   version: string;
   latest_scan: Scan | null;
+  network: Network | null; // the latest scan's network, if it has a baseline
   known_devices: number;
   online_devices: number;
   baseline_devices: number;

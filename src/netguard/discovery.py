@@ -8,6 +8,9 @@ Discovery needs no root privileges and works in two passes:
 2. ARP cache: read the OS's ARP table to get those MAC addresses. This also
    finds devices that ignore ping (many phones and firewalled PCs) but still
    answered the ARP request that the ping triggered.
+
+While the sweep runs, an mDNS / Bonjour query asks devices for their names and
+services (see netguard.mdns), which also finds some that ignore ping.
 """
 
 import ipaddress
@@ -19,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from netguard import mdns
 from netguard.host_info import get_local_ip
 from netguard.vendors import lookup_vendor
 
@@ -49,6 +53,8 @@ class Device:
     mac: str | None = None
     hostname: str | None = None
     vendor: str | None = None
+    mdns_name: str | None = None  # the name it announces, e.g. "Living Room TV"
+    device_type: str | None = None  # e.g. "printer", from its mDNS services
 
 
 def parse_network(spec: str) -> ipaddress.IPv4Network:
@@ -144,9 +150,11 @@ def read_arp_table() -> dict[str, str]:
 def lookup_hostname(ip: str) -> str | None:
     """Reverse DNS: ask the network's DNS server (usually the router) for a name."""
     try:
-        return socket.gethostbyaddr(ip)[0]
+        name = socket.gethostbyaddr(ip)[0]
     except OSError:
         return None
+    # Devices choose their own names through DHCP, so keep printable text only.
+    return mdns.clean_text(name)
 
 
 def discover_devices(
@@ -154,18 +162,23 @@ def discover_devices(
     timeout: float = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
     vendors: dict[str, str] | None = None,
+    use_mdns: bool = True,
 ) -> list[Device]:
     """Find live devices in the network, sorted by IP address.
 
     vendors is an OUI -> manufacturer table (see netguard.vendors); without it,
-    only randomized MACs get a vendor label.
+    only randomized MACs get a vendor label. use_mdns=False skips asking devices
+    for their names over mDNS.
     """
-    alive = ping_sweep(network, timeout=timeout, workers=workers)
+    with ThreadPoolExecutor(max_workers=1) as background:
+        announced_future = background.submit(mdns.browse) if use_mdns else None
+        alive = ping_sweep(network, timeout=timeout, workers=workers)
+        announced = announced_future.result() if announced_future else {}
     arp_table = read_arp_table()  # read after the sweep, so it is freshly filled
 
     # The ARP cache covers every network this machine talks to; keep only ours.
     host_ips = {str(ip) for ip in network.hosts()}
-    found = alive | (arp_table.keys() & host_ips)
+    found = alive | ((arp_table.keys() | announced.keys()) & host_ips)
     ips = sorted(found, key=ipaddress.ip_address)
     if not ips:
         return []
@@ -177,5 +190,17 @@ def discover_devices(
     for ip, hostname in zip(ips, hostnames, strict=True):
         mac = arp_table.get(ip)
         vendor = lookup_vendor(mac, vendors or {}) if mac else None
-        devices.append(Device(ip=ip, mac=mac, hostname=hostname, vendor=vendor))
+        info = announced.get(ip)
+        devices.append(
+            Device(
+                ip=ip,
+                mac=mac,
+                # A device's own mDNS name ("Borhans-iPhone.local") stays the same when
+                # its private MAC changes; routers often number theirs ("iphone-761").
+                hostname=(info.hostname if info else None) or hostname,
+                vendor=vendor,
+                mdns_name=info.name if info else None,
+                device_type=info.device_type if info else None,
+            )
+        )
     return devices

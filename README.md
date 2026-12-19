@@ -20,6 +20,9 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Fast concurrent scanning with a thread pool
 - Service name lookup (22 → ssh, 443 → https)
 - Discover devices on the local network with IP, MAC, hostname, and manufacturer (no root needed)
+- Learn device names and types over mDNS / Bonjour ("Living Room TV", printer, speaker), and give devices your own names
+- Keep a separate baseline for each network (home, office), picked automatically
+- Recognize phones and laptops whose private (randomized) MAC address changed
 - Spot randomized (private) MAC addresses used by phones and laptops
 - Save discovered devices and scan history in SQLite
 - Save a **baseline** of your normal network and get alerts when it changes: new devices, devices gone, ports opened or closed
@@ -35,7 +38,6 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 
 ## Planned Features
 
-- Better device names (mDNS / Bonjour), custom device names, and baselines for several networks
 - Dashboard login, a "Trust this device" button, charts over time, and a phone-friendly layout
 - Software version detection and warnings about known vulnerabilities (CVEs)
 - UPnP router exposure check, certificate checks, and weekly email reports
@@ -82,13 +84,21 @@ netguard check                             # find devices, scan their ports, rep
 netguard baseline save                     # mark the latest check as "normal"
 netguard baseline                          # show the baseline
 netguard baseline save --merge             # accept new devices, keep ones that are off
+netguard name 192.168.1.31 "Living room speaker"  # your own name for a device
+netguard networks                          # saved networks; 'networks rename 1 Home'
 netguard alerts --severity warning         # alert history, with IDs
 netguard accept 12 --note "my dev database" # stop alerting about something intended
 netguard accepted                          # what you have accepted
 netguard unaccept 1                        # alert about it again
 ```
 
-Typical first run: `netguard check`, look over the devices, then `netguard baseline save`. From then on, `netguard check` tells you what changed. Phones and tablets that were asleep during the first check will show up later as "new"; once you recognize them, add them with `netguard baseline save --merge`.
+Typical first run: `netguard check`, look over the devices, then `netguard baseline save --name Home`. From then on, `netguard check` tells you what changed. Phones and tablets that were asleep during the first check will show up later as "new"; once you recognize them, add them with `netguard baseline save --merge`.
+
+### Several networks and device names
+
+Each network gets its own baseline. Check at home, save with `baseline save --name Home`; check at the office, save with `--name Office`. From then on `check` picks the right one by itself. A network is recognized by its address range and its router's MAC address, since many homes use the same 192.168.1.0/24, so a friend's network is not mistaken for yours. If your router's MAC suddenly changes while your own devices are still there, NetGuard still treats it as home, so the ARP spoofing alert below can fire.
+
+Devices that announce themselves over mDNS / Bonjour (printers, TVs, speakers, Apple devices, smart-home gear) show up with their own names and a type. Give any device your own name with `netguard name IP-or-MAC "Name"`; it is used everywhere, including alerts. Phones and laptops that switch to a new private MAC address are recognized by the name they announce, and their baseline entry and name move to the new address.
 
 ### Smarter alerts
 
@@ -258,6 +268,8 @@ netguard/
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
 │   ├── export.py           # JSON / CSV export of history
 │   ├── host_info.py        # hostname, local IP, and router address
+│   ├── mdns.py             # device names and types over mDNS / Bonjour
+│   ├── networks.py         # which saved network (and baseline) a scan belongs to
 │   ├── notify.py           # desktop, webhook, and email notifications
 │   ├── paths.py            # where NetGuard stores its files
 │   ├── port_scanner.py     # TCP port scanning

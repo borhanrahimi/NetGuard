@@ -12,11 +12,20 @@ const scan: Scan = {
   device_count: 2,
   checked_ports: [23, 80, 443],
   alert_count: 2,
+  network_id: 1,
 };
 
 const summary: Summary = {
   version: "0.1.0",
   latest_scan: scan,
+  network: {
+    id: 1,
+    name: "Home",
+    cidr: "192.168.1.0/24",
+    gateway_mac: "dc:08:da:d2:14:11",
+    created_at: "2026-12-15T12:00:00Z",
+    baseline_devices: 2,
+  },
   known_devices: 3,
   online_devices: 2,
   baseline_devices: 2,
@@ -29,8 +38,11 @@ const devices: Device[] = [
   {
     mac: "dc:08:da:d2:14:11",
     ip: "192.168.1.1",
+    name: null,
+    mdns_name: null,
     hostname: "router.lan",
     vendor: "ASKEY COMPUTER CORP",
+    device_type: "router",
     first_seen: "2026-12-15T12:00:00Z",
     last_seen: "2026-12-16T12:00:00Z",
     online: true,
@@ -43,8 +55,11 @@ const devices: Device[] = [
   {
     mac: "ce:73:6d:1e:05:a7",
     ip: "192.168.1.68",
+    name: null,
+    mdns_name: null,
     hostname: "iphone.lan",
     vendor: "(randomized MAC)",
+    device_type: null,
     first_seen: "2026-12-16T12:00:00Z",
     last_seen: "2026-12-16T12:00:00Z",
     online: true,
@@ -54,8 +69,11 @@ const devices: Device[] = [
   {
     mac: "b4:e2:5b:68:e1:7d",
     ip: "192.168.1.91",
+    name: null,
+    mdns_name: null,
     hostname: null,
     vendor: "HP Inc.",
+    device_type: null,
     first_seen: "2026-12-15T12:00:00Z",
     last_seen: "2026-12-15T12:00:00Z",
     online: false,
@@ -95,6 +113,7 @@ const detail: ScanDetail = {
     {
       ip: "192.168.1.1",
       mac: devices[0].mac,
+      name: null,
       hostname: "router.lan",
       vendor: null,
       open_ports: devices[0].open_ports!,
@@ -137,6 +156,28 @@ describe("App", () => {
     expect(screen.getByText("router.lan")).toBeInTheDocument();
     expect(screen.getByText("HP Inc.", { selector: ".device-name" })).toBeInTheDocument();
     expect(screen.getByText("not checked")).toBeInTheDocument();
+  });
+
+  it("shows the network's name and each device's type", async () => {
+    render(<App />);
+    expect(await screen.findByText(/Home · 192\.168\.1\.0\/24 · last scan/)).toBeInTheDocument();
+    expect(screen.getByText(/on Home · saved/)).toBeInTheDocument();
+    const routerRow = screen.getByText("router.lan").closest("tr")!;
+    expect(within(routerRow).getByText("router · ASKEY COMPUTER CORP")).toBeInTheDocument();
+  });
+
+  it("prefers the name the user gave a device, then the announced one", async () => {
+    mockApi({
+      "/api/devices": [
+        { ...devices[0], mdns_name: "SBE1V1K" },
+        { ...devices[2], name: "Office printer", mdns_name: "HP LaserJet", device_type: "printer" },
+      ],
+    });
+    render(<App />);
+    expect(await screen.findByText("SBE1V1K")).toBeInTheDocument();
+    const printerRow = screen.getByText("Office printer").closest("tr")!;
+    expect(within(printerRow).getByText("printer · HP Inc.")).toBeInTheDocument();
+    expect(screen.queryByText("HP LaserJet")).not.toBeInTheDocument();
   });
 
   it("marks devices that are not in the baseline", async () => {

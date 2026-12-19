@@ -15,6 +15,7 @@ from netguard.discovery import Device
 from netguard.host_info import HostInfo
 from netguard.port_scanner import PortResult, PortState
 from netguard.risk import DEFAULT_CHECK_PORTS
+from netguard.vendors import RANDOMIZED
 
 
 @pytest.fixture
@@ -112,8 +113,10 @@ def fake_discover(monkeypatch, netguard_home):
     """Replace the real network sweep and record how it was called."""
     calls = []
 
-    def discover_devices(network, timeout, workers, vendors):
-        calls.append({"network": str(network), "timeout": timeout, "workers": workers})
+    def discover_devices(network, timeout, workers, vendors, use_mdns):
+        calls.append(
+            {"network": str(network), "timeout": timeout, "workers": workers, "mdns": use_mdns}
+        )
         return [
             Device("192.168.1.1", "dc:08:da:d2:14:11", "router.lan", "ASKEY COMPUTER CORP"),
             Device("192.168.1.43", None, None, None),
@@ -139,7 +142,11 @@ def test_discover_prints_and_saves(fake_discover, netguard_home, capsys):
 
 def test_discover_passes_options(fake_discover):
     cli.main(["discover", "-n", "10.0.0.0/28", "--timeout", "0.5", "--workers", "8", "--no-save"])
-    assert fake_discover == [{"network": "10.0.0.0/28", "timeout": 0.5, "workers": 8}]
+    cli.main(["discover", "--no-mdns", "--no-save"])
+    assert fake_discover == [
+        {"network": "10.0.0.0/28", "timeout": 0.5, "workers": 8, "mdns": True},
+        {"network": "192.168.1.0/24", "timeout": 1.0, "workers": 64, "mdns": False},
+    ]
 
 
 def test_discover_no_save(fake_discover, netguard_home, capsys):
@@ -251,7 +258,7 @@ def test_check_without_baseline(network, capsys):
     assert "Found 2 devices with 3 open ports" in out
     assert "No baseline yet" in out
     assert "No risky services found." in out
-    assert "run 'netguard baseline save'" in out
+    assert "run 'netguard baseline save --name NAME'" in out
     assert "Saved as scan #1" in out
     assert network.port_calls[0]["hosts"] == [ROUTER.ip, CAMERA.ip]
 
@@ -265,7 +272,9 @@ def test_check_without_baseline_still_flags_risky_services(network, capsys):
 
 def test_check_after_baseline_all_clear(network, capsys):
     run(capsys, "check")
-    assert "Saved 2 devices to the baseline from scan #1" in run(capsys, "baseline", "save")
+    out = run(capsys, "baseline", "save")
+    assert "Saved 2 devices to the baseline of 192.168.1.0/24 from scan #1" in out
+    assert "netguard networks rename 1 Home" in out
 
     out = run(capsys, "check")
     assert "Compared with the baseline" in out
@@ -403,12 +412,13 @@ def test_check_bad_notification_settings_fail_before_scanning(network, monkeypat
 
 def test_check_on_another_network_skips_the_baseline(network, monkeypatch, capsys):
     run(capsys, "check")
-    run(capsys, "baseline", "save")
+    run(capsys, "baseline", "save", "--name", "Home")
 
     network.devices = [Device("10.0.0.5", "3c:22:fb:00:00:05", "cafe.lan", None)]
     out = run(capsys, "check", "-n", "10.0.0.0/24")
 
-    assert "The baseline is for 192.168.1.0/24, not this network" in out
+    assert "This network has no baseline yet" in out
+    assert "Known networks: Home (192.168.1.0/24)" in out
     assert "New device" not in out
     assert "Known device not seen" not in out
 
@@ -501,7 +511,9 @@ def test_export_to_terminal_and_file(network, netguard_home, capsys):
     assert "Exported devices as CSV" in run(
         capsys, "export", "devices", "-f", "csv", "-o", str(target)
     )
-    assert target.read_text().startswith("mac,ip,hostname,vendor,first_seen,last_seen")
+    assert target.read_text().startswith(
+        "mac,ip,name,mdns_name,hostname,vendor,device_type,first_seen,last_seen"
+    )
 
 
 @pytest.fixture
@@ -607,3 +619,96 @@ def test_accept_and_unaccept_unknown_ids(netguard_home, capsys):
     assert "no alert with ID 99" in capsys.readouterr().err
     assert cli.main(["unaccept", "99"]) == 1
     assert "no accepted risk with ID 99" in capsys.readouterr().err
+
+
+# --- Phase 8: names, networks, rotated MACs ----------------------------------------
+
+
+def test_name_a_device(network, capsys):
+    run(capsys, "check")
+
+    assert 'Named 192.168.1.37 (fc:fd:71:48:25:31) "Front door camera"' in run(
+        capsys, "name", CAMERA.ip, "Front door camera"
+    )
+    assert "Front door camera" in run(capsys, "devices")
+    network.open_ports = {CAMERA.ip: {23}}
+    assert "on 192.168.1.37 (Front door camera, AltoBeam Inc.)" in run(capsys, "check")
+
+    out = run(capsys, "name", CAMERA.mac, "--clear")
+    assert "it shows as camera.lan again" in out
+    assert "Front door camera" not in run(capsys, "devices")
+
+
+def test_name_errors(network, capsys):
+    run(capsys, "check")
+    assert cli.main(["name", "192.168.1.250", "Nobody"]) == 1
+    assert "no known device at 192.168.1.250" in capsys.readouterr().err
+    assert cli.main(["name", CAMERA.ip]) == 2  # neither a name nor --clear
+    assert cli.main(["name", CAMERA.ip, "Cam", "--clear"]) == 2
+
+
+def test_check_labels_the_router(network, netguard_home, capsys):
+    run(capsys, "check")
+    with closing(storage.connect(netguard_home / "netguard.db")) as conn:
+        assert storage.find_device(conn, ROUTER.ip).device_type == "router"
+
+
+def test_networks_list_rename_and_remove(network, capsys):
+    assert "No networks saved yet" in run(capsys, "networks")
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+
+    listed = run(capsys, "networks")
+    assert "1    192.168.1.0/24        192.168.1.0/24      dc:08:da:d2:14:11  2" in listed
+
+    assert "Renamed network 1 to Home" in run(capsys, "networks", "rename", "1", "Home")
+    assert "=== Home (192.168.1.0/24), router dc:08:da:d2:14:11 ===" in run(capsys, "baseline")
+    assert "Compared with the baseline of Home (192.168.1.0/24)" in run(capsys, "check")
+
+    assert "Removed network 1" in run(capsys, "networks", "remove", "1")
+    assert "No baseline yet" in run(capsys, "check")
+    assert cli.main(["networks", "remove", "1"]) == 1
+    assert cli.main(["networks", "rename", "7", "X"]) == 1
+
+
+def test_a_friends_network_with_the_same_range_gets_its_own_baseline(network, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save", "--name", "Home")
+
+    # Same 192.168.1.0/24, but another router and none of our devices.
+    friends_router = Device(ROUTER.ip, "a4:2b:b0:00:00:01", "router.home", None)
+    tv = Device("192.168.1.50", "a4:77:33:00:00:50", "tv.home", None)
+    network.devices = [friends_router, tv]
+    out = run(capsys, "check")
+    assert "This network has no baseline yet" in out
+    assert "The router" not in out  # not mistaken for ARP spoofing at home
+    assert "New device" not in out
+
+    assert "Saved 2 devices to the baseline of Friends" in run(
+        capsys, "baseline", "save", "--name", "Friends"
+    )
+    assert "Compared with the baseline of Friends" in run(capsys, "check")
+
+    network.devices = [ROUTER, CAMERA]  # back home
+    assert "Compared with the baseline of Home" in run(capsys, "check")
+
+
+def test_phone_with_a_rotated_private_mac(network, netguard_home, capsys):
+    old_phone = Device("192.168.1.68", "ce:73:6d:1e:05:a7", "Borhans-iPhone.local", RANDOMIZED)
+    network.devices = [ROUTER, CAMERA, old_phone]
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    run(capsys, "name", old_phone.ip, "My phone")
+
+    new_phone = Device("192.168.1.70", "9e:41:07:12:34:88", "Borhans-iPhone.local", RANDOMIZED)
+    network.devices = [ROUTER, CAMERA, new_phone]
+    out = run(capsys, "check")
+    assert "INFO      Known device 192.168.1.70 (Borhans-iPhone.local" in out
+    assert "changed its private MAC from ce:73:6d:1e:05:a7 to 9e:41:07:12:34:88" in out
+    assert "New device" not in out
+    assert "Known device not seen" not in out
+
+    # The baseline and the name followed the phone, so the next check is quiet.
+    assert "All clear" in run(capsys, "check")
+    with closing(storage.connect(netguard_home / "netguard.db")) as conn:
+        assert storage.find_device(conn, new_phone.mac).alias == "My phone"

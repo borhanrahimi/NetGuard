@@ -44,5 +44,11 @@ describe("deviceName", () => {
     expect(deviceName({ hostname: "printer.lan", vendor: "HP Inc." })).toBe("printer.lan");
     expect(deviceName({ hostname: null, vendor: "HP Inc." })).toBe("HP Inc.");
     expect(deviceName({ hostname: null, vendor: "(randomized MAC)" })).toBe("Unknown device");
+    expect(
+      deviceName({ name: "Office printer", mdns_name: "HP", hostname: "hp.lan", vendor: null }),
+    ).toBe("Office printer");
+    expect(deviceName({ name: null, mdns_name: "HP", hostname: "hp.lan", vendor: null })).toBe(
+      "HP",
+    );
   });
 });

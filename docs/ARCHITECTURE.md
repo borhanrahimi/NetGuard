@@ -34,13 +34,15 @@ flowchart LR
 | `port_scanner` | Concurrent TCP connect scan; reports open / closed / filtered and service names | Done |
 | `discovery` | Find devices on the LAN: ping sweep, then read the OS ARP cache; reverse DNS for hostnames | Done |
 | `vendors` | MAC → manufacturer from the IEEE OUI list; detects randomized MACs | Done |
+| `mdns` | mDNS / DNS-SD client (standard library): asks for service types, then their instances; parses DNS messages; device names and types | Done |
+| `networks` | Recognize which saved network a scan belongs to: address range + router MAC, or known devices (pure function) | Done |
 | `storage` | Persist devices and scans in SQLite (baselines in Phase 3) | Done |
 | `detector` | Compare a scan against the baseline and emit alerts with severities; ARP spoofing signs; which alerts an accepted risk covers (pure functions, no I/O) | Done |
 | `activity` | Learn when each device is usually online and flag unusual times (pure functions, no I/O) | Done |
 | `risk` | Table of risky ports with a severity and a plain-language reason | Done |
 | `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
 | `export` | History as JSON or CSV | Done |
-| `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `risks` (accept, accepted, unaccept), `web` (serve); each registers its own subcommands | Done |
+| `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `risks` (accept, accepted, unaccept), `identity` (name, networks), `web` (serve); each registers its own subcommands | Done |
 | `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
 | `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 
@@ -64,14 +66,25 @@ erDiagram
     SCAN ||--o{ ALERT : raised
     DEVICE ||--o{ ACCEPTED_RISK : "is allowed"
     DEVICE ||--o{ SCAN_DEVICE : "seen as"
+    NETWORK ||--o{ SCAN : "recognized in"
+    NETWORK ||--o{ BASELINE_DEVICE : "normally has"
     BASELINE_DEVICE ||--o{ BASELINE_PORT : "normally has"
     DEVICE {
         string mac PK
         string ip "latest"
         string hostname
         string vendor
+        string alias "name the user gave it"
+        string mdns_name "name it announces"
+        string device_type
         datetime first_seen
         datetime last_seen
+    }
+    NETWORK {
+        int id PK
+        string name
+        string cidr
+        string gateway_mac "router when baseline saved"
     }
     SCAN {
         int id PK
@@ -79,6 +92,8 @@ erDiagram
         datetime started_at
         datetime finished_at
         string checked_ports "NULL for discovery-only"
+        string gateway "router IP"
+        int network_id FK
     }
     SCAN_DEVICE {
         int scan_id FK
@@ -93,12 +108,14 @@ erDiagram
         string service
     }
     BASELINE_DEVICE {
+        int network_id PK
         string mac PK
         string ip
         string checked_ports
         datetime added_at
     }
     BASELINE_PORT {
+        int network_id FK
         string mac FK
         int port
     }
@@ -141,7 +158,15 @@ A port only counts as opened or closed if it was checked both in the baseline an
 
 Devices are identified by **MAC address** rather than IP, because IPs change with DHCP. Devices whose MAC can't be read are still recorded in the scan, but not tracked as devices.
 
-If the network being checked is not the one the baseline was saved from (a laptop on another Wi-Fi), the baseline is skipped and only risky services are reported.
+### Networks
+
+Each network has its own baseline. `networks.recognize` picks the saved network for a scan: same address range and same router MAC; otherwise, same range and at least one of its baseline devices present (not counting the router). Matching on the range alone would confuse every home on 192.168.1.0/24; matching on the router MAC alone would make ARP spoofing look like a new network instead of raising the alarm. A network that isn't recognized gets no baseline comparison, only risky-service and shared-MAC checks, until the user saves one. Saving a baseline records the router's MAC it saw.
+
+### Device identity
+
+`mdns.browse` sends DNS-SD queries from an ordinary port, so devices reply by unicast ("legacy unicast", RFC 6762 §6.7) and NetGuard never needs port 5353. It runs in a background thread during the ping sweep. Names come only from services where people choose them (AirPlay, Cast, printers, ...), never IDs or UUIDs, and are stripped of control characters; they are only displayed.
+
+A device's announced mDNS hostname is preferred over the router's DNS name, because routers often number theirs (`iphone-761.lan`) per MAC, while the device's own name stays the same. `detector.match_rotated_macs` uses it: a new randomized MAC matches a missing randomized baseline MAC with the same hostname, if that hostname is unique on both sides. The check then moves the baseline entry, custom name, and accepted risks to the new MAC.
 
 ### ARP spoofing
 
@@ -172,7 +197,8 @@ Notifications go through `notify.notify(notifiers, alerts, …)`. Each notifier 
 | `GET /api/alerts?limit=&severity=` | Recent alerts, newest scan first |
 | `GET /api/scans?limit=` | Scan history |
 | `GET /api/scans/{id}` | One scan with its devices, open ports, and alerts |
-| `GET /api/baseline` | The known-good devices and their ports |
+| `GET /api/baseline?network_id=` | The known-good devices and their ports (default: the latest scan's network) |
+| `GET /api/networks` | Saved networks with their router MAC and baseline size |
 | `GET /api/health` | Liveness check |
 
 Each port in a response carries its service name and risk level, so the dashboard can highlight risky ports without repeating the risk rules. Each request opens its own SQLite connection; FastAPI may open it in one worker thread and use it in another, so the API connects with `check_same_thread=False` (safe because a connection is never shared between requests).
@@ -192,6 +218,9 @@ The React app (`frontend/`) has no router or state library: one `App` component 
 | ARP spoofing detection | From the ARP cache discovery already reads | No root or packet capture needed; catches the attack while it is active during a check |
 | Unusual-time rule | Compare only with checks that ran at that hour | Avoids flagging everything at hours NetGuard never runs; learns from new sightings automatically |
 | Accepting alerts | By alert ID, stored as a scope (device + port, ...) | The user picks from what they see; one entry keeps covering future checks |
+| mDNS | Own small client on the standard library | Keeps the CLI dependency-free; only queries and parsing are needed, not publishing |
+| Network identity | Address range + router MAC, falling back to known devices | Tells same-range networks apart without hiding ARP spoofing at home |
+| Rotated MACs | Match by the device's own hostname, only if unique; still alert (info) | Hostnames can be spoofed, so a match is never silent |
 | Scheduling | Built-in `watch` loop, plus exit codes for cron | Works the same on every OS with nothing to install; cron/launchd users still get a clean hook |
 | Notifications | Standard library only (`subprocess`, `urllib`, `smtplib`) | No dependencies; a webhook covers Slack, Discord, ntfy, and custom tools |
 | Secrets | SMTP password from environment variables | Never typed on the command line, so never in shell history or `ps` output |

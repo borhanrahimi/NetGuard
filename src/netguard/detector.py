@@ -16,7 +16,7 @@ from enum import Enum
 
 from netguard.port_scanner import lookup_service
 from netguard.risk import Severity, assess_port
-from netguard.vendors import RANDOMIZED
+from netguard.vendors import RANDOMIZED, is_randomized
 
 
 class AlertKind(str, Enum):
@@ -28,6 +28,7 @@ class AlertKind(str, Enum):
     GATEWAY_CHANGED = "gateway_changed"
     SHARED_MAC = "shared_mac"
     UNUSUAL_TIME = "unusual_time"
+    MAC_CHANGED = "mac_changed"
 
 
 @dataclass
@@ -42,6 +43,9 @@ class Host:
     # The ports that were actually checked. A port can only be "newly opened" or
     # "closed" if it was checked both in the baseline and now.
     checked_ports: set[int] = field(default_factory=set)
+    # A display name: the one the user gave the device, or the one it announces
+    # over mDNS. Only for showing; devices are always identified by MAC.
+    name: str | None = None
 
 
 @dataclass
@@ -57,7 +61,7 @@ class Alert:
 def describe(host: Host) -> str:
     """A short human label, e.g. "192.168.1.91 (printer.lan, HP Inc.)"."""
     vendor = None if host.vendor == RANDOMIZED else host.vendor  # the MAC says more
-    details = [part for part in (host.hostname, vendor, host.mac) if part]
+    details = [part for part in (host.name or host.hostname, vendor, host.mac) if part]
     return f"{host.ip} ({', '.join(details[:2])})" if details else host.ip
 
 
@@ -80,11 +84,15 @@ def compare(
 
     if baseline is not None:
         current_macs = {host.mac for host in current if host.mac}
+        rotated = match_rotated_macs(baseline, current)
 
         for host in current:
             if not host.mac:
                 continue  # without a MAC we can't tell which known device this is
             known = baseline.get(host.mac)
+            if known is None and host.mac in rotated:
+                known = baseline[rotated[host.mac]]
+                alerts.append(mac_changed_alert(host, known))
             if known is None:
                 alerts.append(new_device_alert(host))
                 continue
@@ -106,7 +114,7 @@ def compare(
                 )
 
         for mac, known in baseline.items():
-            if mac not in current_macs:
+            if mac not in current_macs and mac not in rotated.values():
                 alerts.append(
                     Alert(
                         Severity.INFO,
@@ -233,6 +241,61 @@ def remove_accepted(
     """Drop alerts the user has accepted. Returns the remaining alerts and how many were hidden."""
     kept = [a for a in alerts if acceptance_key(a) not in accepted]
     return kept, len(alerts) - len(kept)
+
+
+# --- Private (randomized) MAC addresses that change ------------------------------
+
+
+def identity_name(host: Host) -> str | None:
+    """The hostname without its domain, lowercased: "Borhans-iPhone.lan" -> "borhans-iphone"."""
+    return host.hostname.split(".")[0].lower() or None if host.hostname else None
+
+
+def match_rotated_macs(baseline: dict[str, Host], current: list[Host]) -> dict[str, str]:
+    """Known devices that came back with a new private MAC. Returns new MAC -> old MAC.
+
+    Phones and laptops can rotate their randomized MAC, which would otherwise look
+    like one device leaving and a stranger arriving. A new randomized MAC is matched
+    to a known randomized one that is missing now, when both have the same hostname
+    and that hostname is unique in the baseline and in this scan. Hostnames can be
+    chosen by anyone on the network, so a match is still reported, never silent.
+    """
+    current_macs = {h.mac for h in current if h.mac}
+
+    def unique_by_name(hosts: Iterable[Host]) -> dict[str, Host]:
+        groups: dict[str, list[Host]] = defaultdict(list)
+        for host in hosts:
+            if name := identity_name(host):
+                groups[name].append(host)
+        return {name: group[0] for name, group in groups.items() if len(group) == 1}
+
+    known = unique_by_name(baseline.values())
+    seen = unique_by_name(current)
+    matches = {}
+    for name, host in seen.items():
+        old = known.get(name)
+        if (
+            old is not None
+            and host.mac
+            and old.mac
+            and host.mac not in baseline
+            and old.mac not in current_macs
+            and is_randomized(host.mac)
+            and is_randomized(old.mac)
+        ):
+            matches[host.mac] = old.mac
+    return matches
+
+
+def mac_changed_alert(host: Host, known: Host) -> Alert:
+    return Alert(
+        Severity.INFO,
+        AlertKind.MAC_CHANGED,
+        f"Known device {describe(host)} changed its private MAC from {known.mac} to "
+        f"{host.mac}; recognized by its hostname, and the baseline now follows it",
+        host.ip,
+        host.mac,
+    )
 
 
 def new_device_alert(host: Host) -> Alert:

@@ -42,7 +42,17 @@ export function ipToNumber(ip: string): number {
 
 export const RANDOMIZED_VENDOR = "(randomized MAC)";
 
-export function deviceName(device: { hostname: string | null; vendor: string | null }): string {
+interface Named {
+  name?: string | null;
+  mdns_name?: string | null;
+  hostname: string | null;
+  vendor: string | null;
+}
+
+/** The best name for a device: the user's own, the announced one, the hostname, the vendor. */
+export function deviceName(device: Named): string {
+  if (device.name) return device.name;
+  if (device.mdns_name) return device.mdns_name;
   if (device.hostname) return device.hostname;
   if (device.vendor && device.vendor !== RANDOMIZED_VENDOR) return device.vendor;
   return "Unknown device";

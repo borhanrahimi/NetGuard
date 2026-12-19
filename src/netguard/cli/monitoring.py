@@ -16,6 +16,7 @@ from netguard import (
     discovery,
     export,
     host_info,
+    networks,
     notify,
     port_scanner,
     storage,
@@ -23,12 +24,14 @@ from netguard import (
 )
 from netguard.cli.common import (
     add_db_option,
+    add_mdns_option,
     db_path,
     format_interval,
     format_time,
     host_name,
     interval,
     network_arg,
+    network_label,
     port_list,
     positive_float,
     positive_int,
@@ -125,6 +128,7 @@ def add_check_options(parser: argparse.ArgumentParser) -> None:
         default=port_scanner.DEFAULT_WORKERS,
         help="number of ports to check at the same time (default: %(default)s)",
     )
+    add_mdns_option(parser)
     add_db_option(parser)
 
     alerts = parser.add_argument_group("notifications")
@@ -169,7 +173,12 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
     gateway = host_info.get_default_gateway()
     if gateway and ipaddress.ip_address(gateway) not in network:
         gateway = None  # the router of some other network; it can't be checked here
-    devices = discovery.discover_devices(network, vendors=vendors.load_vendors())
+    devices = discovery.discover_devices(
+        network, vendors=vendors.load_vendors(), use_mdns=args.mdns
+    )
+    for device in devices:
+        if device.ip == gateway:
+            device.device_type = "router"  # routers often look like computers over mDNS
     port_results = port_scanner.scan_hosts(
         [d.ip for d in devices], args.ports, timeout=args.timeout, workers=args.workers
     )
@@ -183,9 +192,50 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
             vendor=d.vendor,
             open_ports={r.port for r in port_results[d.ip] if r.state == PortState.OPEN},
             checked_ports=set(args.ports),
+            name=d.mdns_name,
         )
         for d in devices
     ]
+    gateway_mac = next((d.mac for d in devices if d.ip == gateway and d.mac), None)
+
+    with closing(storage.connect(db_path(args))) as conn:
+        # Names the user gave their devices win over announced ones.
+        aliases = {d.mac: d.alias for d in storage.list_devices(conn) if d.alias}
+        for host in hosts:
+            host.name = aliases.get(host.mac) or host.name
+        profiles = storage.list_networks(conn)
+        profile = networks.recognize(
+            profiles,
+            str(network),
+            gateway_mac,
+            {d.mac for d in devices if d.mac},
+            storage.baseline_macs(conn),
+        )
+        baseline = storage.load_baseline(conn, profile.id) if profile else None
+        baseline_time = storage.baseline_saved_at(conn, profile.id) if profile else None
+        rotated = detector.match_rotated_macs(baseline, hosts) if baseline else {}
+
+        history = storage.presence_history(conn, str(network), finished_at - activity.LOOKBACK)
+        accepted = {risk.key for risk in storage.list_accepted_risks(conn)}
+        alerts = detector.compare(baseline, hosts, gateway)
+        alerts += activity.unusual_time_alerts(history, hosts, finished_at)
+        alerts, hidden = detector.remove_accepted(detector.sort_alerts(alerts), accepted)
+
+        scan_id = storage.save_scan(
+            conn,
+            str(network),
+            devices,
+            started_at,
+            finished_at,
+            args.ports,
+            port_results,
+            gateway=gateway,
+            network_id=profile.id if profile else None,
+        )
+        storage.save_alerts(conn, scan_id, alerts, finished_at)
+        for new_mac, old_mac in rotated.items():
+            storage.move_device_identity(conn, profile.id, old_mac, new_mac)
+
     if verbose:
         print_open_ports(hosts)
         print()
@@ -193,38 +243,27 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
     elapsed = (finished_at - started_at).total_seconds()
     print(f"Found {len(devices)} devices with {open_count} open ports in {elapsed:.1f}s")
 
-    with closing(storage.connect(db_path(args))) as conn:
-        baseline = storage.load_baseline(conn)
-        baseline_networks = storage.baseline_networks(conn)
-        # A laptop on another Wi-Fi would otherwise report every home device as
-        # gone and every device here as new.
-        other_network = bool(baseline_networks) and str(network) not in baseline_networks
-        history = storage.presence_history(conn, str(network), finished_at - activity.LOOKBACK)
-        accepted = {risk.key for risk in storage.list_accepted_risks(conn)}
-
-        alerts = detector.compare(None if other_network else baseline, hosts, gateway)
-        alerts += activity.unusual_time_alerts(history, hosts, finished_at)
-        alerts, hidden = detector.remove_accepted(detector.sort_alerts(alerts), accepted)
-        scan_id = storage.save_scan(
-            conn, str(network), devices, started_at, finished_at, args.ports, port_results
-        )
-        storage.save_alerts(conn, scan_id, alerts, finished_at)
-        baseline_time = storage.baseline_saved_at(conn)
-
-    if other_network:
-        known = ", ".join(sorted(baseline_networks))
+    # A laptop on another Wi-Fi would otherwise report every home device as gone
+    # and every device there as new, so each network has its own baseline.
+    if profile is not None and baseline is not None:
+        if verbose:
+            print(
+                f"Compared with the baseline of {network_label(profile)} "
+                f"from {format_time(baseline_time)}."
+            )
+    elif any(p.baseline_devices for p in profiles):
+        known = ", ".join(network_label(p) for p in profiles if p.baseline_devices)
         print(
-            f"The baseline is for {known}, not this network, so only risky services were checked."
+            "This network has no baseline yet, so only risky services were checked. "
+            f"Known networks: {known}."
         )
-    elif baseline is None:
+    else:
         print("No baseline yet, so only risky services were checked.")
-    elif verbose:
-        print(f"Compared with the baseline from {format_time(baseline_time)}.")
     print()
     if alerts:
         print_alerts(alerts)
         print(f"\n{detector.summarize(alerts)}")
-    elif baseline is not None and not other_network:
+    elif baseline is not None:
         print("All clear: everything matches the baseline.")
     else:
         print("No risky services found.")
@@ -234,7 +273,8 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
 
     if baseline is None and verbose:
         print(
-            "If every device above is yours, run 'netguard baseline save' to mark this as normal."
+            "If every device above is yours, run 'netguard baseline save --name NAME' "
+            "to mark this network as normal (e.g. --name Home)."
         )
     print(f"Saved as scan #{scan_id}")
     return CheckResult(str(network), scan_id, alerts)
