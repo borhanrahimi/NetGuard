@@ -3,9 +3,14 @@
 The baseline is the user's statement of "this is normal": the known devices
 and the ports each one had open. Every difference becomes an Alert with a
 severity, and risky services are flagged even when nothing changed.
+
+Signs of ARP spoofing (a man-in-the-middle attack) are flagged too: the router
+answering with a different MAC address, or one MAC answering for several IPs.
 """
 
 import ipaddress
+from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -20,6 +25,9 @@ class AlertKind(str, Enum):
     PORT_OPENED = "port_opened"
     PORT_CLOSED = "port_closed"
     RISKY_SERVICE = "risky_service"
+    GATEWAY_CHANGED = "gateway_changed"
+    SHARED_MAC = "shared_mac"
+    UNUSUAL_TIME = "unusual_time"
 
 
 @dataclass
@@ -59,10 +67,13 @@ def port_label(port: int) -> str:
     return f"{port} ({service})" if service else str(port)
 
 
-def compare(baseline: dict[str, Host] | None, current: list[Host]) -> list[Alert]:
+def compare(
+    baseline: dict[str, Host] | None, current: list[Host], gateway: str | None = None
+) -> list[Alert]:
     """Return alerts for the current scan, most severe first.
 
-    baseline maps MAC -> Host. With no baseline, only risky services are reported.
+    baseline maps MAC -> Host. With no baseline, only risky services and shared
+    MAC addresses are reported. gateway is the router's IP address, if known.
     """
     alerts: list[Alert] = []
     already_reported: set[tuple[str, int]] = set()  # (ip, port) pairs
@@ -121,7 +132,107 @@ def compare(baseline: dict[str, Host] | None, current: list[Host]) -> list[Alert
                     )
                 )
 
+    if baseline is not None and gateway:
+        alerts.extend(gateway_alerts(baseline, current, gateway))
+    alerts.extend(shared_mac_alerts(current, gateway))
+    return sort_alerts(alerts)
+
+
+def sort_alerts(alerts: Iterable[Alert]) -> list[Alert]:
+    """Most severe first, then by IP address."""
     return sorted(alerts, key=lambda a: (-a.severity.rank, ipaddress.ip_address(a.ip)))
+
+
+# --- ARP spoofing --------------------------------------------------------------
+#
+# Devices find each other's MAC address with ARP, which has no authentication: any
+# device can answer "192.168.1.1 is at my MAC". An attacker who claims the router's
+# IP receives everyone's internet traffic and can read or change it before passing
+# it on. Two traces show up in the ARP cache that discovery reads.
+
+
+def gateway_alerts(baseline: dict[str, Host], current: list[Host], gateway: str) -> list[Alert]:
+    """The router's IP now answers with a different MAC than in the baseline."""
+    expected = next((h for h in baseline.values() if h.ip == gateway), None)
+    seen = next((h for h in current if h.ip == gateway), None)
+    if expected is None or seen is None or not seen.mac or seen.mac == expected.mac:
+        return []
+    return [
+        Alert(
+            Severity.CRITICAL,
+            AlertKind.GATEWAY_CHANGED,
+            f"The router {gateway} now answers with MAC {seen.mac} instead of {expected.mac}: "
+            "possible ARP spoofing (man-in-the-middle). If you replaced the router, "
+            "run 'netguard baseline save'.",
+            gateway,
+            seen.mac,
+        )
+    ]
+
+
+def shared_mac_alerts(current: list[Host], gateway: str | None) -> list[Alert]:
+    """One MAC answers for several IPs. Critical when one of them is the router."""
+    ips_by_mac: dict[str, list[str]] = defaultdict(list)
+    for host in current:
+        if host.mac:
+            ips_by_mac[host.mac].append(host.ip)
+
+    alerts = []
+    for mac, ips in ips_by_mac.items():
+        if len(ips) < 2:
+            continue
+        ips = sorted(ips, key=ipaddress.ip_address)
+        listed = ", ".join(ips)
+        if gateway in ips:
+            alerts.append(
+                Alert(
+                    Severity.CRITICAL,
+                    AlertKind.SHARED_MAC,
+                    f"MAC {mac} answers for the router {gateway} and for other addresses "
+                    f"({listed}): possible ARP spoofing (man-in-the-middle)",
+                    gateway,
+                    mac,
+                )
+            )
+        else:
+            alerts.append(
+                Alert(
+                    Severity.WARNING,
+                    AlertKind.SHARED_MAC,
+                    f"MAC {mac} answers for several addresses ({listed}): possible ARP "
+                    "spoofing, or a Wi-Fi range extender, which does this normally",
+                    ips[0],
+                    mac,
+                )
+            )
+    return alerts
+
+
+# --- Accepted risks ------------------------------------------------------------
+
+
+def acceptance_key(alert: Alert) -> tuple[str, str, int | None] | None:
+    """What accepting this alert covers, as (scope, MAC, port); None if it can't be accepted.
+
+    Accepting a port on a device covers both "risky service open" and "port opened".
+    New devices are accepted by adding them to the baseline instead, and a changed
+    router MAC is never accepted: if the router was replaced, save a new baseline.
+    """
+    if not alert.mac:
+        return None  # without a MAC, the device can't be recognized next time
+    if alert.kind in (AlertKind.RISKY_SERVICE, AlertKind.PORT_OPENED) and alert.port:
+        return ("port", alert.mac, alert.port)
+    if alert.kind in (AlertKind.SHARED_MAC, AlertKind.UNUSUAL_TIME):
+        return (alert.kind.value, alert.mac, None)
+    return None
+
+
+def remove_accepted(
+    alerts: list[Alert], accepted: set[tuple[str, str, int | None]]
+) -> tuple[list[Alert], int]:
+    """Drop alerts the user has accepted. Returns the remaining alerts and how many were hidden."""
+    kept = [a for a in alerts if acceptance_key(a) not in accepted]
+    return kept, len(alerts) - len(kept)
 
 
 def new_device_alert(host: Host) -> Alert:

@@ -5,13 +5,14 @@ Each module registers its own subcommands:
 - scanning:   info, scan, discover, devices, update-vendors
 - monitoring: check, watch, alerts, history, export
 - baseline:   baseline, baseline save
+- risks:      accept, accepted, unaccept
 - web:        serve
 """
 
 import argparse
 
 from netguard import __version__
-from netguard.cli import baseline, monitoring, scanning, web
+from netguard.cli import baseline, monitoring, risks, scanning, web
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
-    for module in (scanning, monitoring, baseline, web):
+    for module in (scanning, monitoring, baseline, risks, web):
         module.register(subparsers)
     return parser
 

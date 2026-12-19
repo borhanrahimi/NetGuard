@@ -30,16 +30,17 @@ flowchart LR
 
 | Module | Responsibility | Status |
 |---|---|---|
-| `host_info` | Hostname and local IP detection | Done |
+| `host_info` | Hostname, local IP, and the default gateway (router) from the OS routing table | Done |
 | `port_scanner` | Concurrent TCP connect scan; reports open / closed / filtered and service names | Done |
 | `discovery` | Find devices on the LAN: ping sweep, then read the OS ARP cache; reverse DNS for hostnames | Done |
 | `vendors` | MAC → manufacturer from the IEEE OUI list; detects randomized MACs | Done |
 | `storage` | Persist devices and scans in SQLite (baselines in Phase 3) | Done |
-| `detector` | Compare a scan against the baseline and emit alerts with severities (pure functions, no I/O) | Done |
+| `detector` | Compare a scan against the baseline and emit alerts with severities; ARP spoofing signs; which alerts an accepted risk covers (pure functions, no I/O) | Done |
+| `activity` | Learn when each device is usually online and flag unusual times (pure functions, no I/O) | Done |
 | `risk` | Table of risky ports with a severity and a plain-language reason | Done |
 | `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
 | `export` | History as JSON or CSV | Done |
-| `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `web` (serve); each registers its own subcommands | Done |
+| `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `risks` (accept, accepted, unaccept), `web` (serve); each registers its own subcommands | Done |
 | `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
 | `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 
@@ -61,6 +62,7 @@ erDiagram
     SCAN ||--o{ SCAN_DEVICE : saw
     SCAN ||--o{ SCAN_PORT : found
     SCAN ||--o{ ALERT : raised
+    DEVICE ||--o{ ACCEPTED_RISK : "is allowed"
     DEVICE ||--o{ SCAN_DEVICE : "seen as"
     BASELINE_DEVICE ||--o{ BASELINE_PORT : "normally has"
     DEVICE {
@@ -109,18 +111,30 @@ erDiagram
         string ip
         int port
     }
+    ACCEPTED_RISK {
+        int id PK
+        string scope "port / shared_mac / unusual_time"
+        string mac
+        int port "only for scope port"
+        string note
+        datetime accepted_at
+    }
 ```
 
 ## Change detection
 
-`netguard check` runs discovery, scans the same ports on every device with one shared thread pool, saves the scan, and passes it to `detector.compare(baseline, hosts)`:
+`netguard check` runs discovery, scans the same ports on every device with one shared thread pool, and passes the result to `detector.compare(baseline, hosts, gateway)` and `activity.unusual_time_alerts(history, hosts, now)`. Accepted risks are removed, and the scan and its alerts are saved together:
 
 | Change | Severity |
 |---|---|
+| The router's IP answers with a different MAC than in the baseline | critical |
+| One MAC answers for the router's IP and other addresses | critical |
 | New open port that is a risky service | critical |
 | Risky service open (even if already in the baseline) | per rule: warning or critical |
 | New device (MAC not in the baseline) | warning |
 | New open port (not risky) | warning |
+| One MAC answers for several addresses (not the router) | warning |
+| Known device online at an hour when it has never been seen | warning |
 | Port closed, or known device not seen | info |
 
 A port only counts as opened or closed if it was checked both in the baseline and in the current scan, so changing `--ports` never causes false alerts. Without a baseline, only risky services are reported.
@@ -128,6 +142,18 @@ A port only counts as opened or closed if it was checked both in the baseline an
 Devices are identified by **MAC address** rather than IP, because IPs change with DHCP. Devices whose MAC can't be read are still recorded in the scan, but not tracked as devices.
 
 If the network being checked is not the one the baseline was saved from (a laptop on another Wi-Fi), the baseline is skipped and only risky services are reported.
+
+### ARP spoofing
+
+ARP has no authentication, so any device can claim "192.168.1.1 is at my MAC" and receive the traffic meant for the router. The ARP cache that discovery already reads shows two traces of this: the router's IP mapping to a MAC other than the baseline's, and one MAC mapping to several IPs (the attacker's own address plus the one it impersonates). The router's IP comes from the OS routing table (`route -n get default`, `/proc/net/route`, `route print`) and is only used if it lies inside the network being checked. Wi-Fi range extenders legitimately answer for their clients with one MAC, so a shared MAC is only critical when it includes the router.
+
+### Unusual times
+
+`activity.unusual_time_alerts` compares the current hour (local time, ±1 hour) with the last 30 days of scans of this network. A device is flagged only if checks ran in that window on at least 3 different days, it was seen in none of them, and it has been seen at least 5 times overall. Requiring checks at that hour avoids the obvious trap: if NetGuard only ever runs in the daytime, nothing is "unusual" at night. Once a device is seen in a window, that window is normal for it.
+
+### Accepted risks
+
+`netguard accept ID` stores what an alert is about as a *scope*: `port` (a device + port, covering both "risky service" and "port opened"), `shared_mac`, or `unusual_time`. `detector.acceptance_key` maps an alert to its scope, and `check` drops matching alerts before saving them, so accepted risks disappear from the CLI, notifications, and the dashboard alike. New devices are accepted by adding them to the baseline instead, and a changed router MAC can never be accepted.
 
 ## Continuous monitoring
 
@@ -163,6 +189,9 @@ The React app (`frontend/`) has no router or state library: one `App` component 
 | Vendor lookup | IEEE OUI CSV, downloaded on demand | Complete and authoritative; keeps the package small and dependency-free |
 | Baseline | Its own tables, saved from a chosen scan | The user decides what "normal" is; `--merge` adds devices without dropping ones that happen to be off |
 | Detector | Pure function over plain dataclasses | Every rule is unit-testable without a database or network |
+| ARP spoofing detection | From the ARP cache discovery already reads | No root or packet capture needed; catches the attack while it is active during a check |
+| Unusual-time rule | Compare only with checks that ran at that hour | Avoids flagging everything at hours NetGuard never runs; learns from new sightings automatically |
+| Accepting alerts | By alert ID, stored as a scope (device + port, ...) | The user picks from what they see; one entry keeps covering future checks |
 | Scheduling | Built-in `watch` loop, plus exit codes for cron | Works the same on every OS with nothing to install; cron/launchd users still get a clean hook |
 | Notifications | Standard library only (`subprocess`, `urllib`, `smtplib`) | No dependencies; a webhook covers Slack, Discord, ntfy, and custom tools |
 | Secrets | SMTP password from environment variables | Never typed on the command line, so never in shell history or `ps` output |

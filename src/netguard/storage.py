@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from netguard.activity import Presence
 from netguard.detector import Alert, AlertKind, Host
 from netguard.discovery import Device
 from netguard.paths import data_dir
@@ -90,6 +91,19 @@ MIGRATIONS = [
         port        INTEGER
     );
     """,
+    # Version 3 (Phase 7): alerts the user has accepted as known and intended.
+    """
+    CREATE TABLE accepted_risks (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope       TEXT NOT NULL,      -- 'port', 'shared_mac', or 'unusual_time'
+        mac         TEXT NOT NULL,
+        port        INTEGER,            -- only for scope 'port'
+        note        TEXT,
+        accepted_at TEXT NOT NULL
+    );
+    -- NULLs never conflict in a UNIQUE index, so compare ports as -1 instead.
+    CREATE UNIQUE INDEX accepted_risks_unique ON accepted_risks (scope, mac, IFNULL(port, -1));
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -122,6 +136,24 @@ class StoredAlert:
     scan_id: int
     created_at: datetime
     alert: Alert
+
+
+@dataclass
+class AcceptedRisk:
+    id: int
+    scope: str  # 'port', 'shared_mac', or 'unusual_time'
+    mac: str
+    port: int | None
+    note: str | None
+    accepted_at: datetime
+    # The device as last seen, for display; None if it was never saved.
+    ip: str | None = None
+    name: str | None = None
+
+    @property
+    def key(self) -> tuple[str, str, int | None]:
+        """Matches detector.acceptance_key of the alerts this covers."""
+        return (self.scope, self.mac, self.port)
 
 
 def default_db_path() -> Path:
@@ -340,6 +372,25 @@ def latest_open_ports(conn: sqlite3.Connection) -> dict[str, list[int]]:
     return {mac: sorted(found) for mac, found in ports.items()}
 
 
+def presence_history(conn: sqlite3.Connection, network: str, since: datetime) -> list[Presence]:
+    """Every scan of this network since a time, oldest first, with the MACs it saw."""
+    rows = conn.execute(
+        """
+        SELECT scans.id, scans.finished_at, scan_devices.mac
+        FROM scans LEFT JOIN scan_devices ON scan_devices.scan_id = scans.id
+        WHERE scans.network = ? AND scans.finished_at >= ?
+        ORDER BY scans.id
+        """,
+        (network, since.isoformat()),
+    ).fetchall()
+    scans: dict[int, Presence] = {}
+    for row in rows:
+        presence = scans.setdefault(row["id"], Presence(datetime.fromisoformat(row["finished_at"])))
+        if row["mac"]:
+            presence.macs.add(row["mac"])
+    return list(scans.values())
+
+
 # --- Baseline ----------------------------------------------------------------
 
 
@@ -482,19 +533,77 @@ def list_alerts(
         f"SELECT * FROM alerts WHERE {where} ORDER BY scan_id DESC, id ASC LIMIT ?",
         (*params, limit),
     ).fetchall()
+    return [stored_alert(row) for row in rows]
+
+
+def get_alert(conn: sqlite3.Connection, alert_id: int) -> StoredAlert | None:
+    row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    return stored_alert(row) if row else None
+
+
+def stored_alert(row: sqlite3.Row) -> StoredAlert:
+    return StoredAlert(
+        id=row["id"],
+        scan_id=row["scan_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        alert=Alert(
+            severity=Severity(row["severity"]),
+            kind=AlertKind(row["kind"]),
+            message=row["message"],
+            ip=row["ip"],
+            mac=row["mac"],
+            port=row["port"],
+        ),
+    )
+
+
+# --- Accepted risks ----------------------------------------------------------
+
+
+def accept_risk(
+    conn: sqlite3.Connection,
+    key: tuple[str, str, int | None],
+    accepted_at: datetime,
+    note: str | None = None,
+) -> int | None:
+    """Accept a risk, keyed as detector.acceptance_key. Returns its id, or None if it
+    was already accepted."""
+    scope, mac, port = key
+    with conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO accepted_risks (scope, mac, port, note, accepted_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (scope, mac, port, note, accepted_at.isoformat()),
+        )
+    return cursor.lastrowid if cursor.rowcount else None
+
+
+def list_accepted_risks(conn: sqlite3.Connection) -> list[AcceptedRisk]:
+    rows = conn.execute(
+        """
+        SELECT accepted_risks.*, devices.ip AS device_ip,
+            COALESCE(devices.hostname, devices.vendor) AS device_name
+        FROM accepted_risks LEFT JOIN devices ON devices.mac = accepted_risks.mac
+        ORDER BY accepted_risks.id
+        """
+    ).fetchall()
     return [
-        StoredAlert(
+        AcceptedRisk(
             id=row["id"],
-            scan_id=row["scan_id"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-            alert=Alert(
-                severity=Severity(row["severity"]),
-                kind=AlertKind(row["kind"]),
-                message=row["message"],
-                ip=row["ip"],
-                mac=row["mac"],
-                port=row["port"],
-            ),
+            scope=row["scope"],
+            mac=row["mac"],
+            port=row["port"],
+            note=row["note"],
+            accepted_at=datetime.fromisoformat(row["accepted_at"]),
+            ip=row["device_ip"],
+            name=row["device_name"],
         )
         for row in rows
     ]
+
+
+def remove_accepted_risk(conn: sqlite3.Connection, risk_id: int) -> bool:
+    """Returns False if there was no accepted risk with that id."""
+    with conn:
+        cursor = conn.execute("DELETE FROM accepted_risks WHERE id = ?", (risk_id,))
+    return cursor.rowcount > 0

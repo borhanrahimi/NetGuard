@@ -25,6 +25,9 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Save a **baseline** of your normal network and get alerts when it changes: new devices, devices gone, ports opened or closed
 - Flag risky services (Telnet, FTP, SMB, RDP, VNC, exposed databases, ...) with info / warning / critical severities
 - Keep an alert history
+- Detect ARP spoofing (man-in-the-middle): the router's MAC changing, or one device answering for several addresses
+- Notice devices online at unusual times, such as the printer at 3 AM
+- Accept alerts you intended (like a database you run on purpose) so they stop warning
 - Watch the network on a schedule and get notified on the desktop, by webhook (Slack, Discord, ...), or by email
 - Browse scan history and export scans, devices, and alerts as JSON or CSV
 - Web dashboard (React) and REST API (FastAPI): devices, alert timeline, scan history
@@ -32,7 +35,6 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 
 ## Planned Features
 
-- ARP spoofing (man-in-the-middle) detection and an "accepted risks" list
 - Better device names (mDNS / Bonjour), custom device names, and baselines for several networks
 - Dashboard login, a "Trust this device" button, charts over time, and a phone-friendly layout
 - Software version detection and warnings about known vulnerabilities (CVEs)
@@ -80,10 +82,19 @@ netguard check                             # find devices, scan their ports, rep
 netguard baseline save                     # mark the latest check as "normal"
 netguard baseline                          # show the baseline
 netguard baseline save --merge             # accept new devices, keep ones that are off
-netguard alerts --severity warning         # alert history
+netguard alerts --severity warning         # alert history, with IDs
+netguard accept 12 --note "my dev database" # stop alerting about something intended
+netguard accepted                          # what you have accepted
+netguard unaccept 1                        # alert about it again
 ```
 
 Typical first run: `netguard check`, look over the devices, then `netguard baseline save`. From then on, `netguard check` tells you what changed. Phones and tablets that were asleep during the first check will show up later as "new"; once you recognize them, add them with `netguard baseline save --merge`.
+
+### Smarter alerts
+
+- **ARP spoofing.** An attacker on your Wi-Fi can pretend to be the router and read everyone's traffic (a man-in-the-middle attack). `check` looks up your router's address and raises a critical alert if it answers with a different MAC than in the baseline, or if one device answers for the router and other addresses too. If you really replaced the router, run `netguard baseline save`. One MAC answering for several other addresses is only a warning, because Wi-Fi range extenders do that normally.
+- **Unusual times.** NetGuard learns when each device is online. If the printer has never been seen around 3 AM in checks on at least 3 different nights, and it shows up at 3 AM, you get a warning. Leave `netguard watch` running for a few days for this to work; it only compares with checks that actually ran at that hour.
+- **Accepted risks.** Some alerts are about things you did on purpose, like MySQL on your own laptop. Find the alert's ID with `netguard alerts`, then `netguard accept ID --note "why"`. Later checks hide it (and say how many they hid); `netguard unaccept` brings it back. New devices are accepted with `netguard baseline save --merge` instead.
 
 ### Continuous monitoring
 
@@ -240,12 +251,13 @@ netguard/
 ├── Dockerfile              # two-stage image: build the dashboard, then the Python package
 ├── .github/workflows/      # CI: tests, lint, coverage, Docker build
 ├── src/netguard/
+│   ├── activity.py         # when each device is usually online; unusual times
 │   ├── api.py              # read-only REST API (FastAPI) + serves the dashboard
 │   ├── cli/                # the `netguard` command, one module per command group
-│   ├── detector.py         # compare a scan with the baseline, produce alerts
+│   ├── detector.py         # compare a scan with the baseline, ARP spoofing, alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)
 │   ├── export.py           # JSON / CSV export of history
-│   ├── host_info.py        # hostname and local IP detection
+│   ├── host_info.py        # hostname, local IP, and router address
 │   ├── notify.py           # desktop, webhook, and email notifications
 │   ├── paths.py            # where NetGuard stores its files
 │   ├── port_scanner.py     # TCP port scanning

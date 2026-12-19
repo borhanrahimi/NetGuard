@@ -76,6 +76,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **A container is not on your LAN.** Docker gives containers their own private network, where a ping sweep finds nothing. On Linux `--network host` fixes that; on macOS and Windows, Docker runs in a VM that can't see the LAN at all. The README says so plainly instead of shipping an image that silently finds zero devices. The image is built in two stages so Node never reaches the final image, and it runs as a normal user.
 - **Testing what CI will run.** Docker isn't installed on my laptop, so before pushing I installed the package the way the image does (non-editable, into a fresh environment) and ran the same smoke test CI runs. The real image build runs in CI on every push.
 
+### Phase 7: Smarter alerts
+
+- **Detecting an attack with data I already had.** ARP spoofing is usually caught by sniffing packets, which needs root. But the ARP cache that discovery reads after every sweep already shows the attack's traces: the router's IP pointing at an unfamiliar MAC, or one MAC claiming the router's IP as well as its own. Detection needed only the router's address from the OS routing table, parsed for macOS, Linux, and Windows and tested against saved command output.
+- **Thinking about false positives first.** Wi-Fi range extenders answer for every device behind them with their own MAC, which looks exactly like spoofing. So a shared MAC is only critical when it involves the router, and the warning names the harmless explanation. Running a real check on my own 15-device network raised no false spoofing alerts.
+- **"Never seen at 3 AM" is meaningless if you never looked at 3 AM.** The obvious version of the unusual-time rule would flag every device at night if NetGuard only runs in the daytime. The rule compares only with checks that actually ran around that hour, on at least 3 different days, and ignores devices seen fewer than 5 times (those are already "new devices"). A test also covers one night of `watch`, which gives many checks at 3 AM but only one day of evidence.
+- **Accepting something means saying what is accepted.** An alert row belongs to one scan, so accepting "alert #12" can't mean much by itself. `accept` turns the alert into a scope (this device + this port, a shared MAC, or unusual times) that keeps covering future checks. Some alerts deliberately can't be accepted: a new device belongs in the baseline, and a changed router MAC is too dangerous to silence.
+- **Tests that ran on my real network by accident.** After adding router detection, every `check` test still passed. That was only because they were calling the real `route` command on my Mac, whose router happens to be 192.168.1.1, the same as the test network's. On CI's Linux machines the answer would differ. The test fixture now fakes the router address too.
+
 ### Topics for later phases
 
 - Telling a genuinely new device apart from a known one that rotated its MAC
@@ -87,8 +95,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design. In short:
 - **Network check (Phase 3):** 18 devices × 27 ports checked and compared with the baseline in about 11s.
 - **Monitoring (Phase 4):** a real `watch` run notified the desktop and a webhook once, then stayed quiet on the next check with the same alerts.
 - **Dashboard (Phase 5):** device list, alert timeline, and scan history for 22 real devices, refreshing every 30 seconds.
-- **Tests:** 209 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library.
-- **Coverage (Phase 6):** 96% of Python statements and branches; 97% of dashboard lines.
+- **Smarter alerts (Phase 7):** on my real network, accepting my laptop's MySQL alert turned the next check into "All clear", with "1 accepted alert not shown"; the router check raised nothing on a healthy network.
+- **Tests:** 249 Python tests with `pytest` (none touch the real network or send real notifications) and 19 dashboard tests with Vitest and Testing Library.
+- **Coverage:** 97% of Python statements and branches; 97% of dashboard lines.
 - **Quality gates (Phase 6):** every push runs lint, format checks, and tests on Python 3.10 – 3.13, lints (oxlint), formats (Prettier), tests and builds the dashboard, and builds the Docker image and calls its API.
 
 ![NetGuard dashboard: device list](images/dashboard-devices.png)

@@ -68,13 +68,13 @@ Goal: the core security feature. Alert when the network deviates from normal.
 - [x] Demo screenshots in the README, made from a made-up network (`scripts/demo_data.py`)
 - [x] Finalize the [case study](CASE_STUDY.md)
 
-## Phase 7 — Smarter alerts ⏳
+## Phase 7 — Smarter alerts ✅
 
 Goal: catch real attacks, and stop repeating alerts the user has already accepted.
 
-- [ ] Detect ARP spoofing (possible man-in-the-middle): the router's MAC address changes, or one MAC claims several IPs
-- [ ] "Accepted risks" list: mark a specific alert (e.g. MySQL on my laptop) as known so it stops warning
-- [ ] Learn when each device is usually online and flag unusual activity (e.g. the printer at 3 AM)
+- [x] Detect ARP spoofing (possible man-in-the-middle): the router's MAC address changes, or one MAC claims several IPs
+- [x] "Accepted risks" list: mark a specific alert (e.g. MySQL on my laptop) as known so it stops warning (`netguard accept ID`, `accepted`, `unaccept`)
+- [x] Learn when each device is usually online and flag unusual activity (e.g. the printer at 3 AM)
 
 ## Phase 8 — Better device identity ⏳
 

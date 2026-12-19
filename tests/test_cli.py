@@ -3,12 +3,14 @@ import json
 import sys
 import time
 import urllib.error
+from contextlib import closing
 from ipaddress import ip_network
 
 import pytest
 
-from netguard import cli, discovery, host_info, notify, port_scanner, vendors
+from netguard import cli, discovery, host_info, notify, port_scanner, storage, vendors
 from netguard.cli.common import interval
+from netguard.detector import AlertKind
 from netguard.discovery import Device
 from netguard.host_info import HostInfo
 from netguard.port_scanner import PortResult, PortState
@@ -208,6 +210,7 @@ def network(monkeypatch, netguard_home):
     class FakeNetwork:
         devices = [ROUTER, CAMERA]
         open_ports = {ROUTER.ip: {80, 443}, CAMERA.ip: {554}}
+        gateway = ROUTER.ip
         port_calls = []
 
     def discover_devices(network, **options):
@@ -231,6 +234,7 @@ def network(monkeypatch, netguard_home):
     monkeypatch.setattr(discovery, "discover_devices", discover_devices)
     monkeypatch.setattr(discovery, "default_network", lambda: ip_network("192.168.1.0/24"))
     monkeypatch.setattr(port_scanner, "scan_hosts", scan_hosts)
+    monkeypatch.setattr(host_info, "get_default_gateway", lambda: FakeNetwork.gateway)
     return FakeNetwork
 
 
@@ -529,3 +533,77 @@ def test_serve_without_web_extras(monkeypatch, netguard_home, capsys):
     monkeypatch.setitem(sys.modules, "uvicorn", None)  # makes `import uvicorn` fail
     assert cli.main(["serve"]) == 2
     assert 'pip install -e ".[web]"' in capsys.readouterr().err
+
+
+# --- ARP spoofing and accepted risks ----------------------------------------------
+
+ATTACKER_MAC = "02:66:6f:6f:00:01"
+
+
+def test_check_detects_a_changed_router_mac(network, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    network.devices = [Device(ROUTER.ip, ATTACKER_MAC), CAMERA]
+
+    out = run(capsys, "check")
+
+    assert f"CRITICAL  The router 192.168.1.1 now answers with MAC {ATTACKER_MAC}" in out
+
+
+def test_check_ignores_a_router_outside_the_network(network, capsys):
+    network.gateway = "10.0.0.1"  # e.g. a VPN's router
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    network.devices = [Device(ROUTER.ip, ATTACKER_MAC), CAMERA]
+
+    assert "The router" not in run(capsys, "check")
+
+
+def latest_alert_id(netguard_home, kind) -> int:
+    with closing(storage.connect(netguard_home / "netguard.db")) as conn:
+        return next(s.id for s in storage.list_alerts(conn) if s.alert.kind == kind)
+
+
+def test_accept_hides_an_alert_until_unaccepted(network, netguard_home, capsys):
+    network.open_ports = {ROUTER.ip: {80}, CAMERA.ip: {23, 554}}
+    assert "Risky service 23 (telnet)" in run(capsys, "check")
+
+    alerts_out = run(capsys, "alerts")
+    assert alerts_out.splitlines()[0].startswith("ID     TIME")
+    alert_id = latest_alert_id(netguard_home, AlertKind.RISKY_SERVICE)
+
+    out = run(capsys, "accept", str(alert_id), "--note", "old camera, isolated")
+    assert "Accepted (ID 1): Risky service 23 (telnet)" in out
+    assert "Already accepted" in run(capsys, "accept", str(alert_id))
+
+    listed = run(capsys, "accepted")
+    assert "192.168.1.37 (camera.lan)" in listed
+    assert "port 23 (telnet)" in listed
+    assert "old camera, isolated" in listed
+
+    out = run(capsys, "check")
+    assert "23 (telnet), 554 (rtsp)" in out  # still listed as open, just not alerted
+    assert "Risky service 23" not in out
+    assert "1 accepted alert not shown" in out
+
+    assert "Removed accepted risk 1" in run(capsys, "unaccept", "1")
+    assert "Risky service 23 (telnet)" in run(capsys, "check")
+    assert "No accepted risks" in run(capsys, "accepted")
+
+
+def test_new_devices_are_not_accepted_but_added_to_the_baseline(network, netguard_home, capsys):
+    run(capsys, "check")
+    run(capsys, "baseline", "save")
+    network.devices = [ROUTER, CAMERA, Device("192.168.1.66", "3c:22:fb:00:00:66")]
+    run(capsys, "check")
+    alert_id = latest_alert_id(netguard_home, AlertKind.NEW_DEVICE)
+
+    assert cli.main(["accept", str(alert_id)]) == 1
+    assert "baseline save --merge" in capsys.readouterr().err
+
+
+def test_accept_and_unaccept_unknown_ids(netguard_home, capsys):
+    assert cli.main(["accept", "99"]) == 1
+    assert "no alert with ID 99" in capsys.readouterr().err
+    assert cli.main(["unaccept", "99"]) == 1
+    assert "no accepted risk with ID 99" in capsys.readouterr().err

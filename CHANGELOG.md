@@ -2,6 +2,18 @@
 
 All notable changes to NetGuard. Versions follow the [roadmap](docs/ROADMAP.md) phases.
 
+## [0.7.0] - 2026-12-18
+
+### Added
+- ARP spoofing detection: a critical alert when the router answers with a different MAC than in the baseline, or when one MAC answers for the router and other addresses; a warning when one MAC answers for several other addresses.
+- The router's address is read from the OS routing table (macOS, Linux, Windows).
+- Accepted risks: `netguard accept ID` stops an alert about something intended (such as a port you opened), `netguard accepted` lists them, `netguard unaccept ID` undoes it. `check` says how many accepted alerts it hid.
+- Unusual activity: a warning when a known device is online at an hour when earlier checks, on at least 3 days, never saw it.
+- Database schema version 3 (`accepted_risks`); existing databases upgrade automatically.
+
+### Changed
+- `netguard alerts` shows each alert's ID.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -1,6 +1,7 @@
 """Watching the network over time: check, watch, alerts, history, export."""
 
 import argparse
+import ipaddress
 import sqlite3
 import sys
 import time
@@ -9,7 +10,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from netguard import detector, discovery, export, notify, port_scanner, storage, vendors
+from netguard import (
+    activity,
+    detector,
+    discovery,
+    export,
+    host_info,
+    notify,
+    port_scanner,
+    storage,
+    vendors,
+)
 from netguard.cli.common import (
     add_db_option,
     db_path,
@@ -155,6 +166,9 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
             f"Checking {network}: finding devices, then scanning {len(args.ports)} ports on each\n"
         )
     started_at = datetime.now(timezone.utc)
+    gateway = host_info.get_default_gateway()
+    if gateway and ipaddress.ip_address(gateway) not in network:
+        gateway = None  # the router of some other network; it can't be checked here
     devices = discovery.discover_devices(network, vendors=vendors.load_vendors())
     port_results = port_scanner.scan_hosts(
         [d.ip for d in devices], args.ports, timeout=args.timeout, workers=args.workers
@@ -185,7 +199,12 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
         # A laptop on another Wi-Fi would otherwise report every home device as
         # gone and every device here as new.
         other_network = bool(baseline_networks) and str(network) not in baseline_networks
-        alerts = detector.compare(None if other_network else baseline, hosts)
+        history = storage.presence_history(conn, str(network), finished_at - activity.LOOKBACK)
+        accepted = {risk.key for risk in storage.list_accepted_risks(conn)}
+
+        alerts = detector.compare(None if other_network else baseline, hosts, gateway)
+        alerts += activity.unusual_time_alerts(history, hosts, finished_at)
+        alerts, hidden = detector.remove_accepted(detector.sort_alerts(alerts), accepted)
         scan_id = storage.save_scan(
             conn, str(network), devices, started_at, finished_at, args.ports, port_results
         )
@@ -209,6 +228,9 @@ def run_check(args: argparse.Namespace, verbose: bool = True) -> CheckResult:
         print("All clear: everything matches the baseline.")
     else:
         print("No risky services found.")
+    if hidden:
+        noun = "alert" if hidden == 1 else "alerts"
+        print(f"{hidden} accepted {noun} not shown (see 'netguard accepted').")
 
     if baseline is None and verbose:
         print(
@@ -308,12 +330,13 @@ def cmd_alerts(args: argparse.Namespace) -> int:
         print("No alerts yet.")
         return 0
 
-    print(f"{'TIME':<18}{'SCAN':<7}{'SEVERITY':<10}MESSAGE")
+    print(f"{'ID':<7}{'TIME':<18}{'SCAN':<7}{'SEVERITY':<10}MESSAGE")
     for item in stored:
         print(
-            f"{format_time(item.created_at):<18}{'#' + str(item.scan_id):<7}"
+            f"{item.id:<7}{format_time(item.created_at):<18}{'#' + str(item.scan_id):<7}"
             f"{item.alert.severity.value.upper():<10}{item.alert.message}"
         )
+    print("\nTo stop an alert about something you intended: netguard accept ID")
     return 0
 
 

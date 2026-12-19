@@ -254,3 +254,64 @@ def test_alerts_newest_scan_first(conn):
 
     assert [a.alert.message for a in list_alerts(conn)] == ["new", "old"]
     assert [a.alert.message for a in list_alerts(conn, limit=1)] == ["new"]
+
+
+def test_upgrades_a_version_2_database(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(storage.MIGRATIONS[0] + storage.MIGRATIONS[1])
+    old.execute("PRAGMA user_version = 2")
+    old.close()
+
+    conn = connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
+    assert storage.list_accepted_risks(conn) == []
+
+
+def test_accept_list_and_remove_risks(conn):
+    save_check(conn)
+    mysql = ("port", PRINTER.mac, 3306)
+    shared = ("shared_mac", "02:00:00:00:00:01", None)
+
+    first = storage.accept_risk(conn, mysql, T1, note="my dev database")
+    second = storage.accept_risk(conn, shared, T2)
+    assert storage.accept_risk(conn, mysql, T2) is None  # already accepted
+    assert storage.accept_risk(conn, shared, T2) is None  # NULL ports count as equal
+
+    risks = storage.list_accepted_risks(conn)
+    assert [(r.id, r.key, r.note) for r in risks] == [
+        (first, mysql, "my dev database"),
+        (second, shared, None),
+    ]
+    # The device's latest address and name, for display; unknown MACs have none.
+    assert (risks[0].ip, risks[0].name) == (PRINTER.ip, "printer.lan")
+    assert (risks[1].ip, risks[1].name) == (None, None)
+
+    assert storage.remove_accepted_risk(conn, first) is True
+    assert storage.remove_accepted_risk(conn, first) is False
+    assert [r.key for r in storage.list_accepted_risks(conn)] == [shared]
+
+
+def test_get_alert(conn):
+    scan_id = save_check(conn)
+    alert = Alert(Severity.WARNING, AlertKind.RISKY_SERVICE, "MySQL", PRINTER.ip, PRINTER.mac, 3306)
+    save_alerts(conn, scan_id, [alert], T1)
+
+    [stored] = list_alerts(conn)
+    assert storage.get_alert(conn, stored.id).alert == alert
+    assert storage.get_alert(conn, stored.id + 1) is None
+
+
+def test_presence_history(conn):
+    save_check(conn, devices=(ROUTER, PRINTER, NO_MAC), at=T1)
+    save_check(conn, devices=(ROUTER,), at=T2)
+    save_scan(conn, "10.0.0.0/24", [PRINTER], T2, T2)  # another network
+    save_scan(conn, "192.168.1.0/24", [], T2, T2)
+
+    history = storage.presence_history(conn, "192.168.1.0/24", since=T1)
+    assert [(p.finished_at, p.macs) for p in history] == [
+        (T1, {ROUTER.mac, PRINTER.mac}),  # devices without a MAC are left out
+        (T2, {ROUTER.mac}),
+        (T2, set()),  # a scan that found nothing still counts as a check
+    ]
+    assert len(storage.presence_history(conn, "192.168.1.0/24", since=T2)) == 2

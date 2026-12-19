@@ -1,4 +1,15 @@
-from netguard.detector import Alert, AlertKind, Host, compare, describe, port_label
+import pytest
+
+from netguard.detector import (
+    Alert,
+    AlertKind,
+    Host,
+    acceptance_key,
+    compare,
+    describe,
+    port_label,
+    remove_accepted,
+)
 from netguard.risk import DEFAULT_CHECK_PORTS, RISKY_PORTS, Severity, assess_port
 from netguard.vendors import RANDOMIZED
 
@@ -172,3 +183,107 @@ class TestRisk:
 
     def test_severity_order(self):
         assert Severity.INFO.rank < Severity.WARNING.rank < Severity.CRITICAL.rank
+
+
+# --- ARP spoofing ----------------------------------------------------------------
+
+ATTACKER_MAC = "02:66:6f:6f:00:01"
+GATEWAY = "192.168.1.1"
+
+
+def test_router_mac_changed():
+    spoofed = router(mac=ATTACKER_MAC, hostname=None, vendor=None)
+
+    alerts = compare(baseline_of(router()), [spoofed], gateway=GATEWAY)
+
+    [changed] = [a for a in alerts if a.kind == AlertKind.GATEWAY_CHANGED]
+    assert changed.severity == Severity.CRITICAL
+    assert (changed.ip, changed.mac) == (GATEWAY, ATTACKER_MAC)
+    assert f"now answers with MAC {ATTACKER_MAC} instead of {ROUTER_MAC}" in changed.message
+    assert alerts[0] == changed  # the most severe alert comes first
+
+
+def gateway_alerts_in(alerts: list[Alert]) -> list[Alert]:
+    return [a for a in alerts if a.kind == AlertKind.GATEWAY_CHANGED]
+
+
+def test_no_gateway_alert_when_router_unchanged_or_unknown():
+    assert compare(baseline_of(router()), [router()], gateway=GATEWAY) == []
+    # The router isn't in the baseline, or wasn't seen this time: nothing to compare.
+    spoofed = router(mac=ATTACKER_MAC)
+    assert gateway_alerts_in(compare(baseline_of(printer()), [spoofed], gateway=GATEWAY)) == []
+    assert gateway_alerts_in(compare(baseline_of(router()), [printer()], gateway=GATEWAY)) == []
+    # Without knowing the router's address, nothing is checked either.
+    assert gateway_alerts_in(compare(baseline_of(router()), [spoofed], gateway=None)) == []
+
+
+def test_router_mac_is_not_checked_without_a_baseline():
+    spoofed = router(mac=ATTACKER_MAC)
+    assert compare(None, [spoofed], gateway=GATEWAY) == []
+
+
+def test_mac_claiming_the_router_and_another_address_is_critical():
+    # Classic ARP spoofing: the attacker's laptop answers for the router's IP too.
+    laptop = Host("192.168.1.50", ATTACKER_MAC, "laptop.lan", None, set(), CHECKED)
+    fake_router = router(mac=ATTACKER_MAC)
+
+    alerts = compare(None, [fake_router, laptop], gateway=GATEWAY)
+
+    [shared] = alerts
+    assert (shared.severity, shared.kind) == (Severity.CRITICAL, AlertKind.SHARED_MAC)
+    assert (shared.ip, shared.mac) == (GATEWAY, ATTACKER_MAC)
+    assert "192.168.1.1, 192.168.1.50" in shared.message
+
+
+def test_shared_mac_without_the_router_is_a_warning():
+    # A Wi-Fi range extender answers for the devices behind it with its own MAC.
+    a = Host("192.168.1.71", ATTACKER_MAC, checked_ports=CHECKED)
+    b = Host("192.168.1.70", ATTACKER_MAC, checked_ports=CHECKED)
+
+    [shared] = compare(None, [router(), a, b], gateway=GATEWAY)
+
+    assert (shared.severity, shared.kind, shared.ip) == (
+        Severity.WARNING,
+        AlertKind.SHARED_MAC,
+        "192.168.1.70",
+    )
+    assert "range extender" in shared.message
+
+
+# --- Accepted risks --------------------------------------------------------------
+
+
+def alert_of(kind: AlertKind, mac: str | None = PRINTER_MAC, port: int | None = None) -> Alert:
+    return Alert(Severity.WARNING, kind, "message", "192.168.1.91", mac, port)
+
+
+@pytest.mark.parametrize(
+    "kind, port, key",
+    [
+        (AlertKind.RISKY_SERVICE, 3306, ("port", PRINTER_MAC, 3306)),
+        (AlertKind.PORT_OPENED, 3306, ("port", PRINTER_MAC, 3306)),
+        (AlertKind.SHARED_MAC, None, ("shared_mac", PRINTER_MAC, None)),
+        (AlertKind.UNUSUAL_TIME, None, ("unusual_time", PRINTER_MAC, None)),
+        (AlertKind.NEW_DEVICE, None, None),
+        (AlertKind.DEVICE_OFFLINE, None, None),
+        (AlertKind.PORT_CLOSED, 80, None),
+        (AlertKind.GATEWAY_CHANGED, None, None),
+    ],
+)
+def test_acceptance_key(kind, port, key):
+    assert acceptance_key(alert_of(kind, port=port)) == key
+
+
+def test_alert_without_mac_cannot_be_accepted():
+    assert acceptance_key(alert_of(AlertKind.RISKY_SERVICE, mac=None, port=23)) is None
+
+
+def test_remove_accepted():
+    mysql = alert_of(AlertKind.RISKY_SERVICE, port=3306)
+    telnet = alert_of(AlertKind.RISKY_SERVICE, port=23)
+    opened = alert_of(AlertKind.PORT_OPENED, port=3306)
+
+    kept, hidden = remove_accepted([mysql, telnet, opened], {("port", PRINTER_MAC, 3306)})
+
+    assert kept == [telnet]
+    assert hidden == 2
