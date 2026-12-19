@@ -1,7 +1,7 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Alert, Device, Scan, ScanDetail, Summary } from "./api";
+import { api, type Alert, type Device, type Scan, type ScanDetail, type Summary } from "./api";
 import App from "./App";
 
 const scan: Scan = {
@@ -145,9 +145,48 @@ beforeEach(() => {
   window.location.hash = "";
   mockApi();
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe("App", () => {
+  it("keeps stale alerts while refreshing the summary and clears the warning on recovery", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: /Alerts/ }));
+    vi.spyOn(api, "alerts").mockRejectedValueOnce(new Error("offline"));
+    vi.spyOn(api, "summary").mockResolvedValue({ ...summary, version: "updated" });
+    const refresh = screen.getByRole("button", { name: "Refresh" });
+    await user.click(refresh);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Alerts.*stale.*Last updated/);
+    expect(screen.getByText(/NetGuard updated/)).toBeInTheDocument();
+    expect(screen.getByText(alerts[0].message)).toBeInTheDocument();
+    await user.click(refresh);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores an automatic response arriving after manual refresh", async () => {
+    let finish!: (value: Summary) => void;
+    vi.spyOn(api, "summary").mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText(/NetGuard 0.1.0/);
+    await act(async () => finish({ ...summary, version: "old" }));
+    expect(screen.getByText(/NetGuard 0.1.0/)).toBeInTheDocument();
+  });
+
+  it("shows devices when the first summary request fails", async () => {
+    vi.spyOn(api, "summary").mockRejectedValueOnce(new Error("offline"));
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Summary unavailable");
+    expect(await screen.findByText("router.lan")).toBeInTheDocument();
+  });
+
   it("shows the summary and devices", async () => {
     render(<App />);
 
@@ -264,5 +303,48 @@ describe("App", () => {
     );
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Is netguard serve running?");
+  });
+
+  it("keeps older scans visible when a new scan arrives", async () => {
+    const user = userEvent.setup();
+    const rows = Array.from({ length: 101 }, (_, i) => ({ ...scan, id: 101 - i }));
+    vi.spyOn(api, "scans").mockImplementation(async (limit, before) =>
+      rows.filter((row) => !before || row.id < before).slice(0, limit),
+    );
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: /Scan history/ }));
+    await user.click(await screen.findByText("Load older"));
+    expect(await screen.findByText("#1")).toBeInTheDocument();
+    rows.unshift({ ...scan, id: 102 });
+    await user.click(screen.getByText("Refresh"));
+    expect(await screen.findByText("#102")).toBeInTheDocument();
+    expect(screen.getByText("#1")).toBeInTheDocument();
+  });
+
+  it("requires login for actions and clears data on logout", async () => {
+    const user = userEvent.setup();
+    const base = fetch;
+    const handler = async (path: string, options: RequestInit) => {
+      if (path === "/api/login") return Response.json({ token: "test-session" });
+      if (new Headers(options.headers).get("Authorization") !== "Bearer test-session")
+        return new Response("", { status: 401 });
+      if (options.method === "POST") return Response.json({});
+      return base(path, options);
+    };
+    vi.stubGlobal("fetch", handler);
+    render(<App />);
+    await user.type(await screen.findByLabelText("Dashboard password"), "example-password");
+    await user.click(screen.getByText("Log in"));
+    const row = (await screen.findByText("iphone.lan")).closest("tr")!;
+    vi.spyOn(window, "prompt").mockReturnValue("Phone");
+    await user.click(within(row).getByText("Rename"));
+    expect(await screen.findByText("Device renamed.")).toBeInTheDocument();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(within(row).getByText("Trust this device"));
+    expect(await screen.findByText("Device added to baseline.")).toBeInTheDocument();
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("Home"));
+    await user.click(screen.getByText("Log out"));
+    expect(await screen.findByText("Log in")).toBeInTheDocument();
+    expect(screen.queryByText("iphone.lan")).toBeNull();
   });
 });

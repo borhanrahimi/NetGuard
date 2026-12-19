@@ -4,6 +4,51 @@ NetGuard is built in phases. Each phase ends with something usable, tested, and 
 
 **Status legend:** ✅ Done · 🚧 In progress · ⏳ Planned
 
+## Next release plan
+
+The four dashboard milestones are complete. See the [setup instructions](../README.md#dashboard-access) to enable login and writes.
+
+### 1. Make refresh reliable ✅
+
+Each dashboard section refreshes independently. A failed request leaves the
+other sections usable, and late responses cannot overwrite a newer refresh.
+
+- [x] Add a Vitest case where alerts fail while a newer summary succeeds.
+      Show the new summary, retain the last alerts with a stale label and last
+      successful refresh time, and clear the warning on recovery.
+- [x] Ignore late results from superseded requests. Test a slow automatic
+      refresh finishing after a manual refresh and verify the newer data stays visible.
+
+### 2. Make older history accessible ✅
+
+`frontend/src/api.ts` displays pages of 200 alerts and 100 scans. Tab badges count the
+returned rows. At 15-minute intervals, 100 scans cover barely a day.
+
+- [x] Add optional cursor pagination to the list routes in `src/netguard/api.py`
+      and their storage queries. Preserve existing response bodies and severity filters.
+- [x] Label counts as loaded rows and add “Load older” to both views. Test with
+      201 alerts and 101 scans. Insert a record between pages and verify every
+      original row appears once and refresh preserves the user's place.
+
+### 3. Add login ✅
+
+- [x] Document local and Docker setup, first login, credential reset and logout.
+      Keep the health check usable by CI and document which reads require login.
+- [x] Add server-side session checks and CSRF protection. Test missing, expired
+      and revoked sessions and cookie-only requests before enabling any writes.
+
+### 4. Ship rename first, then trust ✅
+
+- [x] Reuse CLI naming logic. Verify a rename survives reload and appears in
+      the CLI. Test invalid names and rejected writes leave SQLite unchanged.
+- [x] Preview the selected network and exact baseline changes before confirmation.
+      Reject stale selections if the network changes. Test with two networks and
+      verify only the intended baseline changes, even after a repeated click.
+
+After these milestones, finish Phase 9 with keyboard and 360px mobile checks,
+then charts using full-period aggregates. Verify daily totals against stored
+history beyond the first page. Re-estimate Phases 10 and 11 after this release.
+
 ## Phase 0 — Prototype ✅
 
 - [x] Detect hostname and local IP address
@@ -85,13 +130,13 @@ Goal: fewer "Unknown device" rows and fewer false "new device" alerts.
 - [x] Recognize a known device whose randomized MAC address changed (match by its own mDNS hostname)
 - [x] Separate baselines for several networks (home, office), recognized by address range + router MAC (`netguard networks`)
 
-## Phase 9 — Dashboard actions ⏳
+## Phase 9 — Dashboard actions 🚧
 
-Goal: manage the network from the browser, not only the terminal.
+Manage devices and network baselines from the browser.
 
-- [ ] Login for the dashboard (required before any action that changes data)
-- [ ] "Trust this device" button to add a device to the baseline
-- [ ] Rename devices from the dashboard
+- [x] Login for the dashboard (required before any action that changes data)
+- [x] "Trust this device" button to add a device to the baseline
+- [x] Rename devices from the dashboard
 - [ ] Charts over time: devices online and alerts per day
 - [ ] Phone-friendly layout
 

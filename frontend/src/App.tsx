@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type Alert, type Device, type Scan, type Summary } from "./api";
+import { useRef, useCallback, useSyncExternalStore, useEffect, useState } from "react";
+import { api, auth } from "./api";
 import { AlertsTimeline } from "./components/AlertsTimeline";
 import { DevicesTable } from "./components/DevicesTable";
 import { ScansTable } from "./components/ScansTable";
@@ -19,16 +19,127 @@ function tabFromHash(): Tab {
   return (TABS as string[]).includes(name) ? (name as Tab) : "devices";
 }
 
-interface Data {
-  summary: Summary;
-  devices: Device[];
-  alerts: Alert[];
-  scans: Scan[];
+function useSection<T>(name: string, request: () => Promise<T>, refresh: number) {
+  const [state, setState] = useState<{ value?: T; updated?: string; failed: boolean }>({
+    failed: false,
+  });
+  useEffect(() => {
+    let active = true;
+    void request().then(
+      (value) => {
+        if (active) setState({ value, updated: new Date().toISOString(), failed: false });
+      },
+      () => {
+        if (active) setState((previous) => ({ ...previous, failed: true }));
+      },
+    );
+    return () => {
+      active = false;
+    };
+    // Each refresh deliberately repeats the same request.
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies
+  }, [refresh, request]);
+  const warning = state.updated
+    ? name + " data is stale. Last updated " + formatDateTime(state.updated) + "."
+    : name + " unavailable.";
+  return { value: state.value, warning: state.failed ? warning : null };
+}
+
+// Re-read through the previously loaded boundary so new rows cannot push
+// older ones out of the visible window during a refresh.
+function useHistory<T extends { id: number }>(
+  name: string,
+  fetchPage: (limit: number, cursor?: number) => Promise<T[]>,
+  size: number,
+  refresh: number,
+) {
+  const [boundary, setBoundary] = useState<number>();
+  const previous = useRef<{ boundary?: number; oldest?: number }>({});
+  const load = useCallback(async () => {
+    const through =
+      boundary && previous.current.boundary === boundary ? previous.current.oldest : undefined;
+    const rows: T[] = [];
+    let cursor: number | undefined;
+    for (;;) {
+      const page = await fetchPage(size + 1, cursor);
+      const more = page.length > size;
+      const visible = page.slice(0, size);
+      rows.push(...visible);
+      const end = visible.findIndex((row) => row.id === through);
+      if (end >= 0) {
+        const next = page[end + 1]?.id;
+        return {
+          rows: rows.slice(0, rows.length - visible.length + end + 1),
+          more: next !== undefined,
+          next,
+          boundary,
+        };
+      }
+      if (!more || !boundary || (!through && visible.some((row) => row.id === boundary)))
+        return { rows, more, next: page[size]?.id, boundary };
+      const last = visible[visible.length - 1].id;
+      if (last === cursor) throw new Error("Cursor did not advance");
+      cursor = last;
+    }
+  }, [boundary, fetchPage, size]);
+  const section = useSection(name, load, refresh);
+  useEffect(() => {
+    previous.current = {
+      boundary: section.value?.boundary,
+      oldest: section.value?.rows.at(-1)?.id,
+    };
+  }, [section.value]);
+  return {
+    warning: section.warning,
+    value: section.value?.rows,
+    more: section.value?.more,
+    older: () => {
+      setBoundary(section.value?.next);
+    },
+  };
 }
 
 export default function App() {
-  const [data, setData] = useState<Data | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const status = useSyncExternalStore(auth.subscribe, auth.status);
+  const [failed, setFailed] = useState(false);
+  if (status !== "locked") return <Dashboard signedIn={status === "signedIn"} />;
+  return (
+    <main className="app">
+      <h1>NetGuard</h1>
+      <form
+        className="toolbar"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const password = String(new FormData(event.currentTarget).get("password"));
+          setFailed(false);
+          try {
+            await auth.login(password);
+          } catch {
+            setFailed(true);
+          }
+        }}
+      >
+        <label>
+          Dashboard password{" "}
+          <input name="password" type="password" autoComplete="current-password" required />
+        </label>
+        <button>Log in</button>
+        {failed && <p role="alert">Login failed. Check your password and connection.</p>}
+      </form>
+    </main>
+  );
+}
+
+function Dashboard({ signedIn }: { signedIn: boolean }) {
+  const [refresh, setRefresh] = useState(0);
+  const summary = useSection("Summary", api.summary, refresh);
+  const devices = useSection("Devices", api.devices, refresh);
+  const alerts = useHistory("Alerts", api.alerts, 200, refresh);
+  const scans = useHistory("Scan history", api.scans, 100, refresh);
+  const sections = { devices, alerts, scans };
+  const warnings = [summary, devices, alerts, scans]
+    .map((section) => section.warning)
+    .filter(Boolean);
   const [tab, setTab] = useState<Tab>(tabFromHash);
 
   function selectTab(next: Tab) {
@@ -36,40 +147,17 @@ export default function App() {
     window.history.replaceState(null, "", `#${next}`);
   }
 
-  const load = useCallback(async () => {
-    try {
-      const [summary, devices, alerts, scans] = await Promise.all([
-        api.summary(),
-        api.devices(),
-        api.alerts(),
-        api.scans(),
-      ]);
-      setData({ summary, devices, alerts, scans });
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }, []);
-
   useEffect(() => {
-    // Fetching from the API is the external system this effect syncs with, and
-    // `load` only sets state after its requests finish, never synchronously.
-    // oxlint-disable-next-line react/set-state-in-effect
-    void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
+    const timer = setInterval(() => setRefresh((n) => n + 1), REFRESH_MS);
     return () => clearInterval(timer);
-  }, [load]);
-
-  const latest = data?.summary.latest_scan;
-  const network = data?.summary.network;
-  const tabs: { id: Tab; label: string; count?: number }[] = data
-    ? [
-        { id: "devices", label: "Devices", count: data.devices.length },
-        { id: "alerts", label: "Alerts", count: data.alerts.length },
-        { id: "scans", label: "Scan history", count: data.scans.length },
-      ]
-    : [];
-
+  }, []);
+  const latest = summary.value?.latest_scan;
+  const network = summary.value?.network;
+  const tabs: { id: Tab; label: string; count?: number }[] = [
+    { id: "devices", label: "Devices", count: devices.value?.length },
+    { id: "alerts", label: "Alerts", count: alerts.value?.length },
+    { id: "scans", label: "Scan history", count: scans.value?.length },
+  ];
   return (
     <div className="app">
       <header className="header">
@@ -83,18 +171,27 @@ export default function App() {
             </p>
           )}
         </div>
-        <button onClick={() => void load()}>Refresh</button>
+        {signedIn && (
+          <button onClick={() => auth.logout().catch(() => window.alert("Logout failed. Retry."))}>
+            Log out
+          </button>
+        )}
+        <button onClick={() => setRefresh((n) => n + 1)}>Refresh</button>
       </header>
 
-      {error && (
+      {warnings.length > 0 && (
         <div className="banner" role="alert">
-          Can't load data from the NetGuard API ({error}). Is <code>netguard serve</code> running?
+          {warnings.map((message) => (
+            <div key={message}>{message}</div>
+          ))}
+          {warnings.length === 4 && (
+            <>
+              Is <code>netguard serve</code> running?
+            </>
+          )}
         </div>
       )}
-
-      {!data ? (
-        !error && <p className="muted">Loading…</p>
-      ) : !latest ? (
+      {summary.value && !latest && !summary.warning ? (
         <div className="empty-state">
           <h2>No scans yet</h2>
           <p>
@@ -104,7 +201,7 @@ export default function App() {
         </div>
       ) : (
         <main>
-          <SummaryCards summary={data.summary} />
+          {summary.value && latest && <SummaryCards summary={summary.value} />}
 
           <div className="tabs" role="tablist">
             {tabs.map((t) => (
@@ -114,21 +211,45 @@ export default function App() {
                 aria-selected={tab === t.id}
                 onClick={() => selectTab(t.id)}
               >
-                {t.label} <span className="count">{t.count}</span>
+                {t.label}{" "}
+                <span className="count">
+                  {t.count}
+                  {t.id !== "devices" && t.count !== undefined ? " loaded" : ""}
+                </span>
               </button>
             ))}
           </div>
 
-          {tab === "devices" && (
-            <DevicesTable devices={data.devices} hasBaseline={data.summary.baseline_devices > 0} />
+          {!sections[tab].value && !sections[tab].warning && <p className="muted">Loading…</p>}
+          {tab === "devices" && devices.value && (
+            <DevicesTable
+              devices={devices.value}
+              actions={
+                signedIn
+                  ? {
+                      summary: summary.warning || devices.warning ? undefined : summary.value,
+                      refresh: () => setRefresh((n) => n + 1),
+                    }
+                  : undefined
+              }
+              hasBaseline={(summary.value?.baseline_devices ?? 0) > 0}
+            />
           )}
-          {tab === "alerts" && <AlertsTimeline alerts={data.alerts} />}
-          {tab === "scans" && <ScansTable scans={data.scans} />}
+          {tab === "alerts" && alerts.value && <AlertsTimeline alerts={alerts.value} />}
+          {tab === "scans" && scans.value && <ScansTable scans={scans.value} />}
+          {tab !== "devices" && sections[tab].more && (
+            <button
+              onClick={sections[tab].warning ? () => setRefresh((n) => n + 1) : sections[tab].older}
+            >
+              Load older
+            </button>
+          )}
         </main>
       )}
 
       <footer className="muted small">
-        NetGuard {data?.summary.version} · Only monitor networks you own or have permission to test.
+        NetGuard {summary.value?.version} · Only monitor networks you own or have permission to
+        test.
       </footer>
     </div>
   );

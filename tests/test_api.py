@@ -257,3 +257,86 @@ def test_summary_when_the_latest_network_has_no_baseline(db, tmp_path):
     assert summary["baseline_devices"] == 0
     assert client.get("/api/baseline").json() == []
     assert not any(d["in_baseline"] for d in client.get("/api/devices").json())
+
+
+def test_history_cursors(db, client):
+    conn = connect(db)
+    for _ in range(99):
+        save_scan(conn, "192.168.1.0/24", [], T2, T2)
+    save_alerts(
+        conn,
+        101,
+        [Alert(Severity.WARNING, AlertKind.NEW_DEVICE, "new", PHONE.ip, PHONE.mac)] * 198,
+        T2,
+    )
+    scans = client.get("/api/scans?limit=100").json()
+    alerts = client.get("/api/alerts?limit=200").json()
+    new = save_scan(conn, "192.168.1.0/24", [], T2, T2)
+    save_alerts(
+        conn, new, [Alert(Severity.WARNING, AlertKind.NEW_DEVICE, "later", PHONE.ip, PHONE.mac)], T2
+    )
+    conn.close()
+    scans += client.get(f"/api/scans?before={scans[-1]['id']}").json()
+    alerts += client.get(f"/api/alerts?after={alerts[-1]['id']}").json()
+    assert [s["id"] for s in scans] == list(range(101, 0, -1))
+    assert [a["id"] for a in alerts] == [*range(4, 202), 1, 2, 3]
+    assert client.get("/api/alerts?after=1&severity=critical").json() == []
+
+
+def test_dashboard_sessions_and_actions(db, monkeypatch):
+    password = "a-long-test-password"
+    monkeypatch.setenv("NETGUARD_PASSWORD", password)
+    client = TestClient(create_app(db))
+    rename = f"/api/devices/{PHONE.mac}/rename"
+    trust = f"/api/devices/{PHONE.mac}/trust"
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/devices").status_code == 401
+    assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+
+    def login():
+        token = client.post("/api/login", json={"password": password}).json()["token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    headers = login()
+    assert (
+        client.post(
+            rename, json={"name": "bad"}, headers={"Cookie": "session=" + headers["Authorization"]}
+        ).status_code
+        == 401
+    )
+    assert client.post(rename, json={"name": "  "}, headers=headers).status_code == 422
+    assert client.post(rename, json={"name": " My phone "}, headers=headers).status_code == 200
+    conn = connect(db)
+    from netguard.storage import find_device, load_baseline
+
+    assert find_device(conn, PHONE.mac).alias == "My phone"
+    other = create_network(conn, "Office", "10.0.0.0/24", None, T2)
+    preview = {
+        "network_id": 1,
+        "scan_id": 2,
+        "ip": PHONE.ip,
+        "ports": [],
+        "checked": [23, 80, 443, 554],
+    }
+    for changed in [{"network_id": other}, {"scan_id": 1}, {"ports": [80]}]:
+        assert client.post(trust, json=preview | changed, headers=headers).status_code == 409
+    assert PHONE.mac not in load_baseline(conn, 1)
+    assert client.post(trust, json=preview, headers=headers).status_code == 200
+    assert client.post(trust, json=preview, headers=headers).status_code == 409
+    assert set(load_baseline(conn, 1)) == {ROUTER.mac, CAMERA.mac, PHONE.mac}
+    assert not load_baseline(conn, other)
+    conn.close()
+    assert client.post("/api/logout", headers=headers).status_code == 200
+    assert client.get("/api/summary", headers=headers).status_code == 401
+    headers = login()
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "netguard.api.time", SimpleNamespace(monotonic=lambda: time.monotonic() + 3601)
+    )
+    assert client.post(rename, json={"name": "expired"}, headers=headers).status_code == 401
+
+
+def test_no_password_disables_writes(client):
+    assert client.post(f"/api/devices/{PHONE.mac}/rename", json={"name": "test"}).status_code == 401

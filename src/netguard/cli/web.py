@@ -1,6 +1,7 @@
 """The web dashboard: 'serve'."""
 
 import argparse
+import os
 import sys
 
 from netguard.cli.common import add_db_option, db_path, positive_int
@@ -36,7 +37,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if args.host not in LOCAL_HOSTS:
+    password = os.getenv("NETGUARD_PASSWORD")
+    if password is not None and len(password.strip()) < 16:
+        print("NETGUARD_PASSWORD requires at least 16 characters", file=sys.stderr)
+        return 2
+    if args.host not in LOCAL_HOSTS and password:
+        print("Warning: use HTTPS via a reverse proxy for remote access.", file=sys.stderr)
+    elif args.host not in LOCAL_HOSTS:
         print(
             f"Warning: listening on {args.host}. The dashboard has no login, so anyone who can "
             "reach this address can see your devices and alerts.",

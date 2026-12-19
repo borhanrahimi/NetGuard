@@ -399,8 +399,12 @@ SCAN_QUERY = """
 """
 
 
-def list_scans(conn: sqlite3.Connection, limit: int = 10) -> list[ScanRecord]:
+def list_scans(
+    conn: sqlite3.Connection, limit: int = 10, before: int | None = None
+) -> list[ScanRecord]:
     """The most recent scans, newest first. limit=-1 returns all of them."""
+    if before is not None:
+        return fetch_scans(conn, "scans.id < ?", (before,), limit)
     return fetch_scans(conn, "1 = 1", (), limit)
 
 
@@ -749,6 +753,7 @@ def list_alerts(
     limit: int = 20,
     min_severity: Severity = Severity.INFO,
     scan_id: int | None = None,
+    after: tuple[int, int] | None = None,
 ) -> list[StoredAlert]:
     """The most recent alerts at or above a severity (limit=-1: all).
 
@@ -759,6 +764,9 @@ def list_alerts(
     placeholders = ",".join("?" * len(allowed))
     where = f"severity IN ({placeholders})"
     params: list = list(allowed)
+    if after is not None:
+        where += " AND (scan_id < ? OR (scan_id = ? AND id > ?))"
+        params.extend([after[0], after[0], after[1]])
     if scan_id is not None:
         where += " AND scan_id = ?"
         params.append(scan_id)

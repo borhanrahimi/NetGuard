@@ -34,11 +34,12 @@ NetGuard's goal is to answer three questions: **What is on my network? What chan
 - Watch the network on a schedule and get notified on the desktop, by webhook (Slack, Discord, ...), or by email
 - Browse scan history and export scans, devices, and alerts as JSON or CSV
 - Web dashboard (React) and REST API (FastAPI): devices, alert timeline, scan history
+- Optional dashboard login, device renaming, and baseline updates
 - Docker image with the CLI and the dashboard
 
 ## Planned Features
 
-- Dashboard login, a "Trust this device" button, charts over time, and a phone-friendly layout
+- Charts over time and a phone-friendly layout
 - Software version detection and warnings about known vulnerabilities (CVEs)
 - UPnP router exposure check, certificate checks, and weekly email reports
 - Install with `pipx install netguard` and run as a background service
@@ -202,13 +203,32 @@ Saved as scan #5
 netguard serve                  # then open http://127.0.0.1:8000
 ```
 
-The dashboard shows every device (online or not, new or in the baseline, with risky ports highlighted), an alert timeline you can filter by severity, and the scan history with each scan's devices. It refreshes itself every 30 seconds, so leave `netguard watch` running in another terminal and the page stays current. The REST API behind it is documented at <http://127.0.0.1:8000/docs>.
+The dashboard shows every device (online or not, new or in the baseline, with risky ports highlighted), an alert timeline you can filter by severity, and the scan history with each scan's devices. It refreshes itself every 30 seconds, so leave `netguard watch` running in another terminal and the page stays current. Each section refreshes independently. If a request fails, the dashboard marks saved results as stale and shows their last successful refresh time. Sections without prior results appear as unavailable. Click **Refresh** to retry immediately. The REST API behind it is documented at <http://127.0.0.1:8000/docs>.
 
 ![The alert timeline, newest first and most severe first within each check](docs/images/dashboard-alerts.png)
 
 No scans yet? `python scripts/demo_data.py` writes `demo.db`, a made-up home network with a day of history; open it with `netguard serve --db demo.db`. The screenshots above come from it.
 
-`serve` only listens on this computer by default. `--host 0.0.0.0` makes it reachable from other devices, but there is no login, so anyone on the network could see your device list.
+Use **Load older** in Alerts or Scan history to browse beyond the first 200 alerts or 100 scans. Counts show loaded rows. Filters apply to those rows.
+
+### Dashboard access
+
+By default, `serve` listens on localhost. Anyone who can reach it can read network data. Device changes are disabled until you configure a password.
+
+To enable login, choose a unique password of at least 16 characters. In zsh or Bash, enter it at the hidden prompt and press Return.
+
+```bash
+printf 'Dashboard password: '
+read -rs NETGUARD_PASSWORD
+export NETGUARD_PASSWORD
+netguard serve
+```
+
+Open <http://127.0.0.1:8000> and enter that password. **Rename** changes the device name everywhere the CLI uses it. **Trust this device** adds one online device to the latest scan's network baseline. Review the network, IP, MAC and ports before confirming. This action requires a scan with port results and a saved network profile. If the scan changes, refresh and review again.
+
+Use **Log out** to revoke the session. Sessions expire after one hour. Reloading the page requires a new login because the browser keeps the token in memory. To reset the password, restart the server with a new value. Restarting clears all sessions. Ten failed logins in one minute pause sign-ins for everyone until the oldest failure leaves that window.
+
+With a password set, network data requires an `Authorization: Bearer <token>` header. Obtain the token with `POST /api/login` and a JSON body containing `password`. Health, the dashboard shell and API documentation remain public. Keep the server local or use an HTTPS reverse proxy for remote access.
 
 `netguard check` and `netguard watch` take `--network`, `--db`, and the same `-p/--ports`, `--timeout`, and `--workers` as `scan` (default ports: 27 common and risky ones), plus the notification options `--desktop`, `--webhook URL`, `--email ADDRESS`, and `--notify-level`. `watch` adds `-i/--interval` (default `15m`) and `--count`.
 
@@ -222,6 +242,8 @@ The image contains the CLI and the built dashboard, so it needs neither Python n
 docker build -t netguard .
 docker run -d --name netguard -p 127.0.0.1:8000:8000 -v netguard-data:/data netguard
 ```
+
+For login, export the password as above and add `-e NETGUARD_PASSWORD` before the final `netguard` image name. Recreate the container with the same volume to change the password.
 
 The dashboard is then at <http://127.0.0.1:8000>. The database lives in the `netguard-data` volume, and the container runs as a normal user, not root.
 
@@ -262,7 +284,7 @@ netguard/
 ├── .github/workflows/      # CI: tests, lint, coverage, Docker build
 ├── src/netguard/
 │   ├── activity.py         # when each device is usually online; unusual times
-│   ├── api.py              # read-only REST API (FastAPI) + serves the dashboard
+│   ├── api.py              # REST API (FastAPI) + serves the dashboard
 │   ├── cli/                # the `netguard` command, one module per command group
 │   ├── detector.py         # compare a scan with the baseline, ARP spoofing, alerts
 │   ├── discovery.py        # LAN device discovery (ping sweep + ARP cache)

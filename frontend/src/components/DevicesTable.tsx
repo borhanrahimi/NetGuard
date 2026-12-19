@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Device } from "../api";
+import { request, type Summary, type Device } from "../api";
 import { deviceName, ipToNumber, RANDOMIZED_VENDOR, timeAgo } from "../format";
 import { PortChips } from "./PortChips";
 
@@ -43,10 +43,56 @@ function DeviceDetails({ device }: { device: Device }) {
 export function DevicesTable({
   devices,
   hasBaseline,
+  actions,
 }: {
   devices: Device[];
   hasBaseline: boolean;
+  actions?: { summary?: Summary; refresh: () => void };
 }) {
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const scan = actions?.summary?.latest_scan;
+  const network = actions?.summary?.network;
+
+  async function change(device: Device, action: "rename" | "trust") {
+    let body: object;
+    if (action === "rename") {
+      const name = window.prompt("Device name (1–80 characters)", device.name ?? "");
+      if (name === null) return;
+      if (!name.trim() || name.trim().length > 80) {
+        setMessage("Enter a name of 1–80 characters.");
+        return;
+      }
+      body = { name };
+    } else {
+      if (!scan?.checked_ports || !network || !device.open_ports) return;
+      const ports = device.open_ports.map((port) => port.port);
+      if (
+        !window.confirm(
+          `Add ${device.ip} (${device.mac}) to ${network.name} (${network.cidr})?\nOpen ports: ${ports.join(", ") || "none"}\nChecked ports: ${scan.checked_ports.join(", ")}\nOther baseline entries will stay unchanged.`,
+        )
+      )
+        return;
+      body = {
+        network_id: network.id,
+        scan_id: scan.id,
+        ip: device.ip,
+        ports,
+        checked: scan.checked_ports,
+      };
+    }
+    setBusy(true);
+    try {
+      await request("/api/devices/" + encodeURIComponent(device.mac) + "/" + action, body);
+      setMessage(action === "rename" ? "Device renamed." : "Device added to baseline.");
+      actions?.refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Update failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
 
@@ -60,6 +106,7 @@ export function DevicesTable({
 
   return (
     <section aria-label="Devices">
+      {message && <p role="status">{message}</p>}
       <div className="toolbar">
         <input
           type="search"
@@ -109,6 +156,22 @@ export function DevicesTable({
                       {hasBaseline && !d.in_baseline && <span className="badge new">new</span>}
                     </div>
                     <DeviceDetails device={d} />
+                    {actions && (
+                      <div>
+                        <button disabled={busy} onClick={() => change(d, "rename")}>
+                          Rename
+                        </button>
+                        {d.online &&
+                          !d.in_baseline &&
+                          network &&
+                          scan?.checked_ports &&
+                          d.open_ports && (
+                            <button disabled={busy} onClick={() => change(d, "trust")}>
+                              Trust this device
+                            </button>
+                          )}
+                      </div>
+                    )}
                   </td>
                   <td className="mono">{d.ip}</td>
                   <td className="mono small">{d.mac}</td>

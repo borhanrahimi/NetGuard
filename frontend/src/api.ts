@@ -82,18 +82,58 @@ export interface Summary {
   latest_alerts: Record<Severity, number>;
 }
 
-async function get<T>(path: string): Promise<T> {
-  const response = await fetch(path);
-  if (!response.ok) {
-    throw new Error(`${path} returned ${response.status}`);
-  }
-  return (await response.json()) as T;
+let token = "";
+let locked = false;
+const listeners = new Set<() => void>();
+function setSession(value: string) {
+  token = value;
+  locked = !token;
+  listeners.forEach((listener) => listener());
+}
+export const auth = {
+  subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  },
+  status: () => (locked ? "locked" : token ? "signedIn" : "reader"),
+  async login(password: string) {
+    const result = await request<{ token: string }>("/api/login", { password });
+    setSession(result.token);
+  },
+  async logout() {
+    await request("/api/logout", {});
+    setSession("");
+  },
+};
+
+export async function request<T>(path: string, body?: object): Promise<T> {
+  const current = token;
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: {
+      ...(current ? { Authorization: "Bearer " + current } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (response.status === 401 && current === token) setSession("");
+  if (!response.ok)
+    throw new Error(
+      response.status === 409
+        ? "Selection changed. Refresh and try again."
+        : "Request failed (" + response.status + ")",
+    );
+  return response.json();
 }
 
 export const api = {
-  summary: () => get<Summary>("/api/summary"),
-  devices: () => get<Device[]>("/api/devices"),
-  alerts: (limit = 200) => get<Alert[]>(`/api/alerts?limit=${limit}`),
-  scans: (limit = 100) => get<Scan[]>(`/api/scans?limit=${limit}`),
-  scan: (id: number) => get<ScanDetail>(`/api/scans/${id}`),
+  summary: () => request<Summary>("/api/summary"),
+  devices: () => request<Device[]>("/api/devices"),
+  alerts: (limit = 200, after?: number) =>
+    request<Alert[]>(`/api/alerts?limit=${limit}` + (after ? "&after=" + after : "")),
+  scans: (limit = 100, before?: number) =>
+    request<Scan[]>(`/api/scans?limit=${limit}` + (before ? "&before=" + before : "")),
+  scan: (id: number) => request<ScanDetail>(`/api/scans/${id}`),
 };

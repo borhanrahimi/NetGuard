@@ -22,7 +22,7 @@ flowchart LR
     Detector --> Alerts["Alerts"]
     Alerts --> Notify["Notifications: desktop / webhook / email"]
     Storage --> Export["Export: JSON / CSV"]
-    Storage --> API["REST API (FastAPI, read-only)"]
+    Storage <--> API["REST API (FastAPI)"]
     API --> Dashboard["React Dashboard"]
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
 | `notify` | Desktop (osascript / notify-send), webhook (JSON POST), and email (SMTP + STARTTLS) notifiers | Done |
 | `export` | History as JSON or CSV | Done |
 | `cli/` | The `netguard` command (argparse). One module per command group: `scanning` (info, scan, discover, devices, update-vendors), `monitoring` (check, watch, alerts, history, export), `baseline`, `risks` (accept, accepted, unaccept), `identity` (name, networks), `web` (serve); each registers its own subcommands | Done |
-| `api` | Read-only FastAPI app over the database; serves the built dashboard | Done |
+| `api` | FastAPI app over the database; serves the built dashboard | Done |
 | `frontend/` | React + TypeScript dashboard (Vite), built into `src/netguard/web/dist` | Done |
 
 ## Build and delivery
@@ -188,18 +188,23 @@ Notifications go through `notify.notify(notifiers, alerts, …)`. Each notifier 
 
 ## Web API and dashboard
 
-`netguard serve` runs `api.create_app(db_path)` with uvicorn. The API **only reads** the database; scanning stays in `check` and `watch`, which write to the same SQLite file. The dashboard polls every 30 seconds, so a running `watch` shows up on its own.
+`netguard serve` runs `api.create_app(db_path)` with uvicorn. Authenticated writes use SQLite transactions for renames and baseline additions. Scanning stays in `check` and `watch`, which write to the same SQLite file. The dashboard polls every 30 seconds, so a running `watch` shows up on its own.
 
 | Endpoint | Returns |
 |---|---|
 | `GET /api/summary` | Latest scan, device and baseline counts, open ports, alert counts of the latest check |
 | `GET /api/devices` | Every device ever seen, with online / in-baseline flags and open ports from its latest port check |
-| `GET /api/alerts?limit=&severity=` | Recent alerts, newest scan first |
-| `GET /api/scans?limit=` | Scan history |
+| `GET /api/alerts?limit=&severity=&after=` | Recent alerts, newest scan first |
+| `GET /api/scans?limit=&before=` | Scan history |
 | `GET /api/scans/{id}` | One scan with its devices, open ports, and alerts |
 | `GET /api/baseline?network_id=` | The known-good devices and their ports (default: the latest scan's network) |
 | `GET /api/networks` | Saved networks with their router MAC and baseline size |
+| `POST /api/login`, `POST /api/logout` | Issue or revoke an in-memory bearer session |
+| `POST /api/devices/{mac}/rename` | Set a device alias |
+| `POST /api/devices/{mac}/trust` | Verify the latest scan and merge one host into its network baseline |
 | `GET /api/health` | Liveness check |
+
+Pass the last scan ID as `before` or the last alert ID as `after`. Alerts sort by descending scan ID and ascending alert ID within each scan. Both cursors exclude the previous page’s last row.
 
 Each port in a response carries its service name and risk level, so the dashboard can highlight risky ports without repeating the risk rules. Each request opens its own SQLite connection; FastAPI may open it in one worker thread and use it in another, so the API connects with `check_same_thread=False` (safe because a connection is never shared between requests).
 
@@ -228,10 +233,10 @@ The React app (`frontend/`) has no router or state library: one `App` component 
 | Concurrency | Thread pool | Network I/O–bound workload; simple and effective |
 | CLI parsing | `argparse` | Standard library, no extra dependency; subcommands built in |
 | Service names | Built-in table, then the OS services database | Same answer on every OS for common ports, still covers the rest |
-| API | FastAPI, read-only | Typed Pydantic responses generate the OpenAPI docs; read-only means no login, CSRF, or write races to worry about yet |
+| API | FastAPI | Without a password only reads are available. With a password, data routes require an explicit bearer header. The server accepts no session cookies. |
 | Web extras | `pip install ".[web]"` | The CLI keeps zero dependencies; only the dashboard needs FastAPI and uvicorn |
 | Dashboard | React + TypeScript + Vite, served by FastAPI | One process and one port; types mirror the API models |
-| Binding | `127.0.0.1` by default | The dashboard has no login and shows a map of the network; `--host 0.0.0.0` prints a warning |
+| Binding | `127.0.0.1` by default | Network data is public unless a password is configured. `--host 0.0.0.0` prints a warning |
 
 Larger decisions can be recorded as ADRs in `docs/adr/` as the project grows.
 
